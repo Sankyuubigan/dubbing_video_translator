@@ -111,6 +111,16 @@ const EN_SUBS_KEY = "deedub_live_en_subs";
 const RU_SUBS_KEY = "deedub_live_ru_subs";
 const VOL_KEY = "deedub_live_vol";
 const DUB_VOL_KEY = "deedub_live_dub_vol";
+const PLAYER_SIZE_KEY = "deedub_live_player_size";
+
+// Размер плеера — как у YouTube: обычный / театр (на всю ширину окна, но без
+// fullscreen) / компактный. Настройка переживает перезапуск.
+type PlayerSize = "small" | "medium" | "theater";
+
+function loadPlayerSize(): PlayerSize {
+  const v = localStorage.getItem(PLAYER_SIZE_KEY);
+  return v === "small" || v === "theater" ? v : "medium";
+}
 const QUALITIES = ["source", "1080p60", "1080p", "720p60", "720p", "480p", "360p", "160p"];
 const DUB_LEAD_SECS = 3.0;
 const DUB_SKIP_AFTER = 2.5;
@@ -172,6 +182,7 @@ export default function Live() {
   const [busy, setBusy] = useState(false);
   const [showEn, setShowEn] = useState(() => localStorage.getItem(EN_SUBS_KEY) !== "0");
   const [showRu, setShowRu] = useState(() => localStorage.getItem(RU_SUBS_KEY) !== "0");
+  const [playerSize, setPlayerSize] = useState<PlayerSize>(loadPlayerSize);
   const [currentEn, setCurrentEn] = useState("");
   const [currentRu, setCurrentRu] = useState("");
   const [attachedPort, setAttachedPort] = useState(0);
@@ -279,6 +290,10 @@ export default function Live() {
   useEffect(() => {
     localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
   }, [cfg]);
+
+  useEffect(() => {
+    localStorage.setItem(PLAYER_SIZE_KEY, playerSize);
+  }, [playerSize]);
 
   // Fullscreen только на контейнер .live-player: нативная кнопка <video>
   // разворачивает сам элемент, а оверлеи EN/RU-сабов — его СОСЕДИ в DOM, и в
@@ -1102,7 +1117,24 @@ export default function Live() {
         {err && <div className="live-error">{err}</div>}
       </div>
 
-      <div className="live-player" ref={playerRef}>
+      {/* Размер плеера (как YouTube: обычный / театр / компактный). «Театр»
+          расширяет колонку под окно, не уходя в fullscreen: страница ниже
+          остаётся доступной. Выбор запоминается в localStorage. */}
+      <div className="live-player-bar">
+        <label>
+          Размер плеера:{" "}
+          <select
+            value={playerSize}
+            onChange={(e) => setPlayerSize(e.target.value as PlayerSize)}
+          >
+            <option value="small">Маленький</option>
+            <option value="medium">Средний</option>
+            <option value="theater">Театр (во всю ширину)</option>
+          </select>
+        </label>
+      </div>
+
+      <div className={`live-player live-player--${playerSize}`} ref={playerRef}>
         {/* Э2.2: autoPlay убран — иначе <video> стартовал на 0:00 до готовности
             движков, и первые ~20 с шли без сабов, а ранние фразы умирали. */}
         <video

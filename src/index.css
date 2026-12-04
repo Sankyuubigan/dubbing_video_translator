@@ -41,6 +41,17 @@ body {
   max-width: none;
 }
 
+/* Размер плеера Live расширяет колонку контента: раньше .app был жёстко
+   680px, и видео не росло при увеличении окна (жалоба 04.12.26). :has()
+   поддерживается Chromium/WebView2 с 2022; без него играет обычная 680px. */
+.app:has(.live-player--medium) {
+  max-width: 1040px;
+}
+
+.app:has(.live-player--theater) {
+  max-width: none;
+}
+
 h1 {
   font-size: 24px;
   font-weight: 600;
