@@ -425,6 +425,35 @@
   border-radius: 8px;
 }
 
+/* Своя fullscreen-кнопка: нативная у <video> спрятана
+   (`controlsList="nofullscreen"`), потому что разворачивает сам <video> без
+   оверлеев сабов. Эта зовёт `requestFullscreen` на контейнере из настоящего
+   клика — перехват fullscreenchange не работал (нет user activation). */
+.live-fs-btn {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 20;
+  padding: 6px 10px;
+  font: 600 12px var(--font);
+  color: #fff;
+  background: rgba(0, 0, 0, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 7px;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.15s, background 0.15s;
+}
+
+.live-fs-btn:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.live-player:fullscreen .live-fs-btn {
+  opacity: 0.85;
+}
+
 /* Fullscreen разворачивается на КОНТЕЙНЕР (см. Live.tsx): иначе оверлеи
    сабов — соседи <video> — в полноэкранном режиме не видны. В fullscreen
    видео обязано занять весь экран, а не остаться 100%x480. */

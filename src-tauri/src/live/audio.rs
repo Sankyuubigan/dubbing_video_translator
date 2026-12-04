@@ -783,6 +783,24 @@ fn open_url_block(
 
 /// STT-поток блока: ожидание движка, отправка сэмплов, пересылка финалов
 /// (событие live-subs + мост в очередь переводчика, шаг 3).
+/// Сторож конца STT-потока: любой терминальный выход (честный EOF, обрыв WS,
+/// ошибка отправки), кроме cancel, значит «новых фраз не будет». Слой может
+/// остаться НЕ помеченным полным (аудио-дорожка короче длительности из
+/// метаданных), но политика прогрева обязана узнать, что работы больше нет —
+/// иначе STT/LLM/TTS висят в VRAM вечно (инцидент 04.12.26: источник кончился
+/// на 2535.5 из 2546 с, а TTS 93 раза подряд опрашивал пустую очередь).
+struct SttEofGuard {
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for SttEofGuard {
+    fn drop(&mut self) {
+        if !self.cancel.load(Ordering::SeqCst) {
+            crate::live::cache::mark_stt_eof();
+        }
+    }
+}
+
 fn spawn_stt_thread(
     app: tauri::AppHandle,
     ring: Arc<Ring>,
@@ -796,6 +814,9 @@ fn spawn_stt_thread(
     cancel: Arc<AtomicBool>,
 ) {
     let _ = std::thread::Builder::new().name("live-stt".into()).spawn(move || {
+        // Любой выход из потока, кроме cancel, = новых фраз не будет (см.
+        // SttEofGuard). Guard первым: он сработает и на ранних `return`.
+        let _eof_guard = SttEofGuard { cancel: cancel.clone() };
         // Ждём готовности движка (модель грузится десятки секунд; ready
         // выставляется только после проверки realtime-порта — engine.rs).
         // Э0.2: ожидание слушает cancel — иначе Stop во время загрузки модели

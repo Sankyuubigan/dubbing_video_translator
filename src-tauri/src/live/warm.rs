@@ -68,6 +68,11 @@ pub struct WarmInputs {
     pub dub_enabled: bool,
     pub mt_complete: bool,
     pub dub_complete: bool,
+    /// Источник закрылся, новых STT-фраз не будет, и всё распознанное уже
+    /// переведено/озвучено (см. `source_finished`). Это НЕ «ролик полный»:
+    /// `complete`-флаги могут остаться false (источник короче метаданных), но
+    /// держать движки в VRAM дальше бессмысленно.
+    pub source_exhausted: bool,
     /// Последняя переведённая секунда ролика.
     pub mt_horizon: f64,
     /// Позиция плеера; None — фронт ещё не присылал (старт сессии).
@@ -76,12 +81,35 @@ pub struct WarmInputs {
     pub safety_ahead: f64,
 }
 
+/// Всё, что успели распознать, уже переведено и озвучено, а источник закрыт:
+/// новых фраз не будет. Это не «ролик полный» (`complete`-флаги могут быть
+/// false, если аудио-дорожка короче длительности из метаданных), но держать
+/// STT/LLM/TTS в VRAM дальше не за чем — инцидент 04.12.26: прогрев дошёл до
+/// 2536 из 2546 с, а `mt_complete=false` держал ~9 ГиБ VRAM вечно.
+pub fn source_finished(
+    stt_eof: bool,
+    stt_count: usize,
+    mt_count: usize,
+    dub_count: usize,
+    dub_enabled: bool,
+) -> bool {
+    stt_eof
+        && stt_count > 0
+        && mt_count >= stt_count
+        && (!dub_enabled || dub_count >= mt_count)
+}
+
 /// Решение политики. Чистая функция — вся логика приоритетов здесь.
 pub fn decide(i: WarmInputs) -> WarmMode {
     if !i.enabled {
         return WarmMode::Off;
     }
     if i.mt_complete && (!i.dub_enabled || i.dub_complete) {
+        return WarmMode::Done;
+    }
+    // Источник кончился, работы больше не будет — даже если `complete` не
+    // выставился. Иначе воркеры крутятся вечно и VRAM не освобождается.
+    if i.source_exhausted {
         return WarmMode::Done;
     }
     match i.playhead {
@@ -155,11 +183,19 @@ pub fn start(
                     return;
                 }
                 let p = crate::live::cache::progress();
+                let exhausted = source_finished(
+                    p.stt_eof,
+                    p.stt_count,
+                    p.mt_count,
+                    p.dub_count,
+                    dub_enabled,
+                );
                 let mode = decide(WarmInputs {
                     enabled: true,
                     dub_enabled,
                     mt_complete: p.mt_complete,
                     dub_complete: p.dub_complete,
+                    source_exhausted: exhausted,
                     mt_horizon: p.mt_until,
                     playhead: crate::live::player_position_secs(),
                     safety_ahead: crate::live::SAFETY_AHEAD_SECS,
@@ -186,9 +222,15 @@ pub fn start(
                     // TTS выходят на ближайшей итерации и зовут stop() сами;
                     // STT дропаем здесь (у него нет своего флагового цикла).
                     if !warm_cancel.swap(true, Ordering::SeqCst) {
+                        let why = if p.mt_complete && (!dub_enabled || p.dub_complete) {
+                            "всё переведено и озвучено"
+                        } else {
+                            "источник кончился — всё распознанное переведено и озвучено \
+                             (слой не помечен полным)"
+                        };
                         log::info!(
-                            "Live-warm: ролик прогрет полностью — гашу STT/LLM/TTS \
-                             (плеер, субтитры и экспорт продолжают работать)"
+                            "Live-warm: ролик прогрет полностью — гашу STT/LLM/TTS ({why}); \
+                             плеер, субтитры и экспорт продолжают работать"
                         );
                         stop_stt();
                     }
@@ -210,6 +252,7 @@ mod tests {
             dub_enabled: true,
             mt_complete: false,
             dub_complete: false,
+            source_exhausted: false,
             mt_horizon: 0.0,
             playhead: Some(0.0),
             safety_ahead: 35.0,
@@ -282,6 +325,30 @@ mod tests {
             ..base()
         };
         assert_eq!(decide(i), WarmMode::Done);
+    }
+
+    #[test]
+    fn exhausted_source_is_done_without_complete_flags() {
+        // Инцидент 04.12.26: STT-гейт не признал полноту (источник 2535.5 из
+        // 2546 с), `mt_complete=false` — политика обязана всё равно погасить
+        // движки, когда переводить больше нечего.
+        let i = WarmInputs {
+            source_exhausted: true,
+            mt_horizon: 2536.0,
+            playhead: Some(2400.0),
+            ..base()
+        };
+        assert_eq!(decide(i), WarmMode::Done);
+    }
+
+    #[test]
+    fn source_finished_requires_every_layer_caught_up() {
+        assert!(source_finished(true, 10, 10, 10, true));
+        assert!(source_finished(true, 10, 10, 0, false));
+        assert!(!source_finished(true, 10, 9, 10, true));
+        assert!(!source_finished(true, 10, 10, 9, true));
+        assert!(!source_finished(false, 10, 10, 10, true));
+        assert!(!source_finished(true, 0, 0, 0, true));
     }
 
     #[test]

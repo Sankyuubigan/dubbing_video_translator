@@ -282,24 +282,25 @@ export default function Live() {
 
   // Fullscreen только на контейнер .live-player: нативная кнопка <video>
   // разворачивает сам элемент, а оверлеи EN/RU-сабов — его СОСЕДИ в DOM, и в
-  // полноэкранном режиме они не рендерятся (баг 03.12.26). Перехватываем
-  // `fullscreenchange`: если fullscreen оказался на <video>, выходим и
-  // разворачиваем контейнер. Слушаем и на уровне документа — webview тоже
-  // может инициировать fullscreen сам.
+  // полноэкранном режиме они не рендерятся (баг 03.12.26). Поэтому нативную
+  // кнопку убираем (`controlsList="nofullscreen"`), а свою зовём ПРЯМО из
+  // клика: `requestFullscreen` требует user activation, и перехват
+  // `fullscreenchange` через exit + повторный request не срабатывал — кнопка
+  // выглядела мёртвой (регрессия 0858811, жалоба 04.12.26). Слушатель ниже —
+  // только для подписи кнопки.
+  const [isFullscreen, setIsFullscreen] = useState(false);
   useEffect(() => {
-    const onFsChange = () => {
-      const el = document.fullscreenElement;
-      if (!el) return;
-      if (el === videoRef.current) {
-        void document.exitFullscreen().finally(() => {
-          const box = playerRef.current;
-          if (box) void box.requestFullscreen?.();
-        });
-      }
-    };
+    const onFsChange = () => setIsFullscreen(!!document.fullscreenElement);
     document.addEventListener("fullscreenchange", onFsChange);
     return () => document.removeEventListener("fullscreenchange", onFsChange);
   }, []);
+
+  const toggleFullscreen = () => {
+    const el = playerRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) void document.exitFullscreen();
+    else void el.requestFullscreen?.();
+  };
 
   // Перетаскивание локального файла в окно (режим «file»): путь берём у
   // webview (нативный drop перехватывается Tauri), не браузерное событие.
@@ -1107,6 +1108,9 @@ export default function Live() {
         <video
           ref={videoRef}
           controls
+          // Нативную fullscreen-кнопку прячем: она разворачивает сам <video>,
+          // и оверлеи сабов (соседи в DOM) исчезают. Своя кнопка ниже.
+          controlsList="nofullscreen"
           playsInline
           onPause={() => {
             // Пауза, поставленная ПОЛЬЗОВАТЕЛЕМ (не нашим play()/пребуфером):
@@ -1168,13 +1172,21 @@ export default function Live() {
           // только сам элемент, а оверлеи сабов — его соседи в DOM, и в
           // полноэкранном режиме они бы исчезли (баг 03.12.26). Играем в
           // fullscreen контейнер .live-player — сабы остаются его детьми.
-          onDoubleClick={() => {
-            const el = playerRef.current;
-            if (!el) return;
-            if (document.fullscreenElement) void document.exitFullscreen();
-            else void el.requestFullscreen?.();
+          // preventDefault: не даём UA обработать двойной клик как
+          // собственный fullscreen <video>.
+          onDoubleClick={(e) => {
+            e.preventDefault();
+            toggleFullscreen();
           }}
         />
+        <button
+          type="button"
+          className="live-fs-btn"
+          onClick={toggleFullscreen}
+          title={isFullscreen ? "Выйти из полноэкранного режима" : "Развернуть на весь экран"}
+        >
+          {isFullscreen ? "⤡ Свернуть" : "⛶ Во весь экран"}
+        </button>
         {attachedPort === 0 && (
           <div className="live-placeholder">
             <div className="live-placeholder-card">

@@ -697,6 +697,13 @@ pub struct SessionCache {
     /// `SttLayer.complete` ДИСКА: полнота привязана к слою текущей модели, а не
     /// к общему флагу KeyMeta (иначе смена модели давала ложный хит).
     pub stt_complete: bool,
+    /// Источник аудио закончился, новых фраз НЕ будет (STT-поток вышел по EOF
+    /// или обрыву WS). Не то же, что `stt_complete`: гейт полноты может не
+    /// признать ролик полным (аудио-дорожка короче контейнера/длительности из
+    /// метаданных), но держать движки уже незачем — прогрев обязан освободить
+    /// VRAM, когда всё распознанное переведено и озвучено (инцидент 04.12.26:
+    /// MT/dub 2536 из 2546 с, а `mt_complete=false` держал LLM+TTS в VRAM).
+    pub stt_eof: bool,
     /// MT-слой зафиксирован как полный (идемпотентный `mark_mt_complete`).
     pub mt_complete: bool,
     /// Дубляж покрывает все переведённые фразы (`DubManifest.complete`).
@@ -1065,6 +1072,7 @@ pub fn start_session(
         mt_dirty: 0,
         dub_dirty: 0,
         stt_complete,
+        stt_eof: false,
         mt_complete,
         dub_complete,
         stt_horizon,
@@ -1233,6 +1241,8 @@ pub struct Progress {
     /// Последняя озвученная секунда.
     pub dub_until: f64,
     pub stt_complete: bool,
+    /// Источник кончился, новых STT-фраз не будет (см. `SessionCache::stt_eof`).
+    pub stt_eof: bool,
     pub mt_complete: bool,
     pub dub_complete: bool,
     pub stt_count: usize,
@@ -1248,6 +1258,7 @@ pub fn progress() -> Progress {
             mt_until: s.mt_horizon,
             dub_until: s.dub_horizon,
             stt_complete: s.stt_complete,
+            stt_eof: s.stt_eof,
             mt_complete: s.mt_complete,
             dub_complete: s.dub_complete,
             stt_count: s.stt.len(),
@@ -1556,6 +1567,19 @@ pub fn mark_stt_complete() {
     }
     // MT-воркер ждёт сигнала, чтобы добрать последние фразы и зафиксировать слой.
     bump_stt_seq();
+}
+
+/// STT-поток закончился, но полноту гейт не признал (источник короче
+/// метаданных; аудио-дорожка YouTube нередко короче видеоряда). Новых фраз не
+/// будет — политика прогрева по этому флагу гасит движки, когда всё
+/// распознанное переведено и озвучено. Флаг НЕ пишется на диск: `complete`
+/// по-прежнему честно false, и при следующем открытии STT дошлёт хвост, если
+/// источник станет доступен целиком.
+pub fn mark_stt_eof() {
+    let mut g = SESSION.lock().unwrap();
+    if let Some(s) = g.as_mut() {
+        s.stt_eof = true;
+    }
 }
 
 /// MT закончил очередь и STT полон → фиксируем MT-слой и обновляем complete.
