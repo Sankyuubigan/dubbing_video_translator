@@ -851,7 +851,11 @@ pub fn run() {
                     // каждый селфтест писал бы многомегабайтный mp4 впустую.
                     if let Ok(dest) = std::env::var("DEEDUB_LIVE_SELFTEST_SAVE") {
                         if !dest.trim().is_empty() {
-                            match live::live_save_to_disk(sh.clone(), dest.clone(), None).await {
+                            // Селфтест без UI: прокси не задан — докачка source
+                            // возьмёт фолбэк из конфига плагина (или напрямую).
+                            match live::live_save_to_disk(sh.clone(), dest.clone(), None, None)
+                                .await
+                            {
                                 Ok(rep) => log::info!(
                                     "LIVE-SELFTEST: сохранено '{}' (дубляж={}, {:.1}с)",
                                     rep.output,

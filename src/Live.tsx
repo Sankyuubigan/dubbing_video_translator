@@ -881,6 +881,9 @@ export default function Live() {
         {
           destDir: dir,
           durationS: Number.isFinite(dur) && (dur ?? 0) > 0 ? dur : null,
+          // Тот же прокси, что у сессии: без него сборка не сможет докачать
+          // source на сети, где YouTube API доступен только через прокси.
+          proxy: cfg.proxy,
         },
       );
       setSaveMsg(`Сохранено: ${rep.output}${rep.with_dub ? " (с дубляжом)" : " (только сабы)"}`);

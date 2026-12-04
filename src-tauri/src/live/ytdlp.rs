@@ -109,7 +109,6 @@ pub fn read_pipe_lossy(pipe: &mut impl Read) -> String {
 
 /// Папка движка yt-dlp: из конфига плагина, иначе дефолт рядом с exe приложения.
 pub fn engine_dir(app: &AppHandle) -> PathBuf {
-    use tauri::Manager;
     let cfg = plugin_ytdlp_wrapper::engine::load_config(app);
     match cfg.ytdlp_dir.as_deref() {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),

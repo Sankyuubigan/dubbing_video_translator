@@ -58,7 +58,7 @@ impl SttEngine {
         let model = crate::resolve_stt_model()?;
         let ws_port = pick_free_ports()?;
 
-        let mut args = vec![
+        let args = vec![
             "--server".to_string(),
             "--backend".to_string(),
             "parakeet".to_string(),

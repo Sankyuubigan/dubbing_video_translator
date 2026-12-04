@@ -1013,9 +1013,15 @@ pub async fn live_start(
                 let key_bg = key.clone();
                 let url_bg = source_url.clone();
                 let cancel_bg = cancel.clone();
+                // Прокси сессии — тот же, через который резолвили URL и который
+                // отдаёт плееру /media и /audio. Без него докачка шла напрямую,
+                // а YouTube API с этой сети отдаёт RST 10054 (лог 22:15:38).
+                let proxy_bg = proxy.clone();
                 let handle = tauri::async_runtime::spawn(async move {
-                    if let Err(e) =
-                        download_source_to_cache_bg(&app_bg, &key_bg, &url_bg, &cancel_bg).await
+                    if let Err(e) = download_source_to_cache_bg(
+                        &app_bg, &key_bg, &url_bg, &cancel_bg, proxy_bg,
+                    )
+                    .await
                     {
                         log::warn!("Cache: фоновая докачка source не удалась: {e}");
                     }
@@ -1327,6 +1333,7 @@ pub async fn live_save_to_disk(
     app: tauri::AppHandle,
     dest_dir: String,
     duration_s: Option<f64>,
+    proxy: Option<String>,
 ) -> Result<cache::SaveReport, String> {
     let key = {
         let st = status_slot();
@@ -1345,7 +1352,7 @@ pub async fn live_save_to_disk(
             source = PathBuf::from(&meta.source_path);
         } else if !meta.url.trim().is_empty() {
             log::info!("Cache: source.mp4 нет — качаю в кэш по ссылке {}", meta.url);
-            download_source_to_cache(&app, &key, &meta.url).await?;
+            download_source_to_cache(&app, &key, &meta.url, proxy).await?;
         } else {
             return Err("Нет источника для экспорта (кэш пуст, ссылка неизвестна)".into());
         }
@@ -1376,8 +1383,9 @@ async fn download_source_to_cache(
     app: &tauri::AppHandle,
     key: &str,
     url: &str,
+    proxy: Option<String>,
 ) -> Result<(), String> {
-    download_source_to_cache_inner(app, key, url).await?;
+    download_source_to_cache_inner(app, key, url, proxy).await?;
     cache::set_source_cached(key);
     Ok(())
 }
@@ -1390,11 +1398,12 @@ async fn download_source_to_cache_bg(
     key: &str,
     url: &str,
     cancel: &Arc<AtomicBool>,
+    proxy: Option<String>,
 ) -> Result<(), String> {
     if url.trim().is_empty() {
         return Err("ссылка источника неизвестна".into());
     }
-    download_source_to_cache_inner(app, key, url).await?;
+    download_source_to_cache_inner(app, key, url, proxy).await?;
     if cancel.load(Ordering::SeqCst) {
         log::info!("Cache: сессия остановлена — source докачан, но слой не отмечен");
         return Ok(());
@@ -1411,6 +1420,7 @@ async fn download_source_to_cache_inner(
     app: &tauri::AppHandle,
     key: &str,
     url: &str,
+    session_proxy: Option<String>,
 ) -> Result<(), String> {
     let target = cache::media_file(key);
     let dir = target
@@ -1419,7 +1429,16 @@ async fn download_source_to_cache_inner(
         .to_path_buf();
     std::fs::create_dir_all(&dir).map_err(|e| format!("cache media dir: {e}"))?;
     let cfg = plugin_ytdlp_wrapper::engine::load_config(app);
-    let proxy = cfg.proxy.clone().filter(|p| !p.trim().is_empty());
+    // Прокси: сессионный (поле «Прокси» на вкладке Live) приоритетнее — через
+    // него уже прошли резолв URL и медиа-клиенты, и YouTube API доступен именно
+    // через него. Конфиг плагина — фолбэк (прокси задан в его панели движка).
+    let proxy = session_proxy
+        .filter(|p| !p.trim().is_empty())
+        .or_else(|| cfg.proxy.clone().filter(|p| !p.trim().is_empty()));
+    match proxy.as_deref() {
+        Some(p) => log::info!("Cache: докачка source через прокси {p}"),
+        None => log::info!("Cache: докачка source напрямую (прокси не задан)"),
+    }
     let cookies = cfg.cookies_file.clone().filter(|p| std::path::Path::new(p).is_file());
     let auth = if cookies.is_some() {
         "browser".to_string()
