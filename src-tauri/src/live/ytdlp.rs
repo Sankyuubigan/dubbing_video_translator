@@ -107,10 +107,11 @@ pub fn read_pipe_lossy(pipe: &mut impl Read) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-fn ytdlp_exe(app: &AppHandle) -> PathBuf {
+/// Папка движка yt-dlp: из конфига плагина, иначе дефолт рядом с exe приложения.
+pub fn engine_dir(app: &AppHandle) -> PathBuf {
     use tauri::Manager;
     let cfg = plugin_ytdlp_wrapper::engine::load_config(app);
-    let dir = match cfg.ytdlp_dir.as_deref() {
+    match cfg.ytdlp_dir.as_deref() {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => {
             let exe_dir = std::env::current_exe()
@@ -119,17 +120,48 @@ fn ytdlp_exe(app: &AppHandle) -> PathBuf {
                 .unwrap_or_else(|| PathBuf::from("."));
             plugin_ytdlp_wrapper::engine::ytdlp_manager::default_dir(&exe_dir)
         }
-    };
-    let p = plugin_ytdlp_wrapper::engine::ytdlp_manager::get_exe_path(&dir);
-    if p.exists() {
-        return p;
     }
-    // Фолбэк: yt-dlp в PATH.
-    PathBuf::from("yt-dlp")
+}
+
+/// Один установщик за раз: два параллельных резолва не должны писать один и
+/// тот же `yt-dlp.exe.part` (гонка установки).
+static ENGINE_INSTALL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Гарантирует движок yt-dlp из папки плагина: `<engine_dir>/bin/yt-dlp.exe`.
+///
+/// Проект без системных зависимостей: PATH не смотрим. Если движка в папке
+/// плагина нет — ставим его штатным установщиком плагина (`install_or_update`
+/// качает релиз с GitHub в папку плагина) и только потом запускаем.
+/// Блокирующая — звать из spawn_blocking.
+pub fn ensure_engine(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = engine_dir(app);
+    let exe = plugin_ytdlp_wrapper::engine::ytdlp_manager::get_exe_path(&dir);
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    let _guard = ENGINE_INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if exe.is_file() {
+        return Ok(exe);
+    }
+    log::warn!(
+        "Live: yt-dlp не установлен ({}) — ставлю движок плагина",
+        exe.display()
+    );
+    let log_cb = |m: String| log::info!("[YTDLP] {m}");
+    plugin_ytdlp_wrapper::engine::ytdlp_manager::install_or_update(&dir, &log_cb)?;
+    if exe.is_file() {
+        log::info!("Live: yt-dlp установлен: {}", exe.display());
+        Ok(exe)
+    } else {
+        Err(format!(
+            "yt-dlp не установился: {}. Проверьте установку/сеть в разделе движков.",
+            exe.display()
+        ))
+    }
 }
 
 fn resolve_blocking(app: &AppHandle, url: &str, proxy: Option<&str>) -> Result<String, String> {
-    let exe = ytdlp_exe(app);
+    let exe = ensure_engine(app)?;
     let mut cmd = Command::new(&exe);
     cmd.arg("-g");
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
@@ -461,7 +493,7 @@ fn run_ytdlp_json(
     proxy: Option<&str>,
     js_node: bool,
 ) -> Result<String, String> {
-    let exe = ytdlp_exe(app);
+    let exe = ensure_engine(app)?;
     let mut cmd = Command::new(&exe);
     cmd.arg("-J").arg("--no-warnings");
     if js_node {

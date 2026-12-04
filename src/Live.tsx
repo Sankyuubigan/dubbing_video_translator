@@ -1105,7 +1105,9 @@ export default function Live() {
             title={
               status?.cache_complete
                 ? "Собрать готовое видео с сабами и дубляжом в выбранную папку"
-                : "Доступно, когда ролик переведён целиком (кэш COMPLETE)"
+                : status && !status.cache_source
+                  ? "Исходное видео ещё не скачано в кэш — без него нечего собирать"
+                  : "Доступно, когда ролик переведён целиком (кэш COMPLETE)"
             }
           >
             {saveBusy ? "Сохранение…" : "Сохранить на диск"}
@@ -1288,7 +1290,11 @@ export default function Live() {
                 : `${((status.cache_size_bytes ?? 0) / 1073741824).toFixed(2)} ГБ`}
               {status.cache_max_gb ? ` / ${status.cache_max_gb} ГБ` : ""} · фраз:{" "}
               {status.cache_phrases ?? 0} · озвучено: {status.cache_dub_count ?? 0} ·{" "}
-              {status.cache_complete ? "COMPLETE (можно сохранять)" : "наполняется…"}
+              {status.cache_complete
+                ? "COMPLETE (можно сохранять)"
+                : !status.cache_source
+                  ? "исходник ещё не скачан в кэш (сборка видео недоступна)"
+                  : "наполняется…"}
               {status.cache_source ? " · source в кэше" : ""}
             </div>
           )}

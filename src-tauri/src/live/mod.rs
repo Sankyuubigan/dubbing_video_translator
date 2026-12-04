@@ -1426,15 +1426,14 @@ async fn download_source_to_cache_inner(
     } else {
         cfg.auth_mode.clone().unwrap_or_else(|| "none".into())
     };
-    let ytdlp_dir = match cfg.ytdlp_dir.as_deref() {
-        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-        _ => plugin_ytdlp_wrapper::engine::ytdlp_manager::default_dir(
-            &std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .unwrap_or_else(|| PathBuf::from(".")),
-        ),
-    };
+    // Движок yt-dlp — только из папки плагина (без PATH). Если его там нет,
+    // ensure_engine ставит его штатным установщиком плагина (GitHub → папка
+    // плагина): у юзера всё работает без системных зависимостей.
+    let app_engine = app.clone();
+    tauri::async_runtime::spawn_blocking(move || ytdlp::ensure_engine(&app_engine))
+        .await
+        .map_err(|e| format!("yt-dlp: поток установки движка: {e}"))??;
+    let ytdlp_dir = ytdlp::engine_dir(app);
     let out_dir = dir.to_string_lossy().replace('\\', "/");
     // yt-dlp сам выбирает имя по title; после скачивания переименовываем в
     // канонический source.mp4 (кэш адресуется ключом, а не именем файла).
