@@ -52,6 +52,7 @@ pub fn mux(ctx: PipelineContext) -> Result<PipelineContext> {
         &fmt,
         &ctx.config.ffmpeg_path,
         ctx.config.mix_volume,
+        ctx.config.dub_volume,
         ctx.dubbed_audio_path.as_deref(),
     ) {
         Ok(path) => path,
@@ -74,23 +75,44 @@ fn try_mux(
     fmt: &str,
     ffmpeg_cfg: &Option<String>,
     mix_volume: f64,
+    dub_volume: f64,
     dubbed_audio: Option<&str>,
 ) -> Result<String> {
     let output_path = generate_output_path(input, fmt);
     log::info!("Маскинг: вшиваем субтитры (en + ru) в {}", output_path);
+    mux_to_path(input, srt_en, srt_ru, &output_path, fmt, ffmpeg_cfg, mix_volume, dub_volume, dubbed_audio)?;
+    Ok(output_path)
+}
 
-    let sub_codec = match fmt {
+/// Общий муксер (замечание 4 ревью): один код для офлайн-пайплайна и для
+/// кнопки «Сохранить на диск» в Live. Видео не перекодируется (`-c:v copy`),
+/// громкости независимы: `mix_volume` — оригинал, `dub_volume` — дубляж,
+/// EN/RU SRT вшиваются как две дорожки.
+///
+/// `output` — полный путь результата (у офлайна он генерируется от входного
+/// файла, у Live — выбранная юзером папка). `fmt` — контейнер (`mp4`/`mkv`),
+/// от него только кодек субтитров (mov_text/srt).
+pub fn mux_to_path(
+    input: &str,
+    srt_en: &str,
+    srt_ru: &str,
+    output: &str,
+    fmt: &str,
+    ffmpeg_cfg: &Option<String>,
+    mix_volume: f64,
+    dub_volume: f64,
+    dubbed_audio: Option<&str>,
+) -> Result<()> {
+    let sub_codec = match fmt.to_lowercase().as_str() {
         "mkv" => "srt",
         _ => "mov_text",
     };
-
     let ffmpeg = crate::ffmpeg::resolve(ffmpeg_cfg);
     if let Some(dub_path) = dubbed_audio {
-        run_ffmpeg_mux_with_dub(&ffmpeg, input, srt_en, srt_ru, &output_path, sub_codec, dub_path, mix_volume)?;
+        run_ffmpeg_mux_with_dub(&ffmpeg, input, srt_en, srt_ru, output, sub_codec, dub_path, mix_volume, dub_volume)
     } else {
-        run_ffmpeg_mux(&ffmpeg, input, srt_en, srt_ru, &output_path, sub_codec)?;
+        run_ffmpeg_mux(&ffmpeg, input, srt_en, srt_ru, output, sub_codec)
     }
-    Ok(output_path)
 }
 
 fn run_ffmpeg_mux(ffmpeg: &str, input: &str, srt_en: &str, srt_ru: &str, output: &str, sub_codec: &str) -> Result<()> {
@@ -136,6 +158,7 @@ fn run_ffmpeg_mux_with_dub(
     sub_codec: &str,
     dubbed_audio: &str,
     mix_volume: f64,
+    dub_volume: f64,
 ) -> Result<()> {
     let mut cmd = Command::new(ffmpeg);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -146,7 +169,12 @@ fn run_ffmpeg_mux_with_dub(
         .arg("-sub_charenc").arg("UTF-8")
         .arg("-i").arg(srt_ru)
         .arg("-filter_complex")
-        .arg(format!("[0:a]volume={}[orig];[orig][1:a]amix=inputs=2:duration=first:dropout_transition=2[aout]", mix_volume))
+        // normalize=0 обязателен: по умолчанию amix делит каждый вход на число
+        // входов (-6 дБ), и дубляж в экспорте звучал вдвое тише, чем в плеере
+        // (там громкость рулит фронт). Громкость оригинала — `mix_volume`,
+        // дубляжа — `dub_volume`: два независимых ползунка, сумма уровней и
+        // значит «микс как в плеере».
+        .arg(format!("[0:a]volume={}[orig];[1:a]volume={}[dub];[orig][dub]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]", mix_volume, dub_volume))
         .arg("-map").arg("0:v")
         .arg("-map").arg("[aout]")
         .arg("-map").arg("0:a")

@@ -307,6 +307,37 @@ fn main() {
         "eof не выставился".into(),
     );
 
+    // Регресс 02.12.26 («сабы исчезают после ~54 с»): pending() — это
+    // НЕВЫЧИТАННЫЙ хвост, а не размер буфера. Раньше бэкпрешер читателя
+    // сравнивал с лимитом общий buf.len(), который вычитыванием не уменьшался:
+    // источник наливал 55 с, читатель навсегда залипал, STT дочитывал остаток
+    // и молчал до конца сессии.
+    let ring = Ring::default();
+    let mut c = 0u64;
+    let chunk = vec![0.1f32; 16_000]; // 1 с
+    for _ in 0..55 {
+        ring.push(&chunk);
+        while !ring.take_new(&mut c, 16_000).is_empty() {} // STT успевает всё
+    }
+    check(
+        "кольцо: pending=0 после вычитывания (иначе дедлок @55 с)",
+        ring.pending() == 0,
+        format!("pending={} (buf всё ещё держит считанное)", ring.pending()),
+    );
+    // Недочитанный хвост pending показывает честно.
+    ring.push(&chunk);
+    check(
+        "кольцо: pending видит невычитанный хвост",
+        ring.pending() == 16_000,
+        format!("pending={}", ring.pending()),
+    );
+    let _ = ring.take_new(&mut c, 16_000);
+    check(
+        "кольцо: pending снова 0 после дочитывания",
+        ring.pending() == 0,
+        format!("pending={}", ring.pending()),
+    );
+
     // --- 7. audio.rs: f32→s16le (PCM16 realtime-протокола), разбор событий --
     // 0.5→16383.5→16384 (round от нуля), 1.5/-1.5 зажимаются в [-1..1].
     let s16 = f32_to_s16_le_bytes(&[0.5, -0.5, 1.5, -1.5, 0.0]);
@@ -460,6 +491,92 @@ fn main() {
         !is_tts_file_name("seg_000001.ts") && !is_tts_file_name("tts_1.mp3"),
         "прошло".into(),
     );
+
+    // ── Э1.2/1.4: причина отказа дубляжа — три сценария ────────────────────
+    println!("dub_reason_for:");
+    {
+        use deedub_lib::live::dub_reason_for;
+        // 1) watch — осознанный режим, отказ не ошибка.
+        check(
+            "watch → None (дубляж не применим)",
+            dub_reason_for(true, Some(true), "C:/v.wav").is_none(),
+            format!("{:?}", dub_reason_for(true, Some(true), "C:/v.wav")),
+        );
+        // 2) переключатель выключен — прямая причина.
+        check(
+            "switch off → «выключен переключателем»",
+            dub_reason_for(false, Some(false), "C:/v.wav")
+                .map(|r| r.contains("переключателем"))
+                .unwrap_or(false),
+            format!("{:?}", dub_reason_for(false, Some(false), "C:/v.wav")),
+        );
+        // 3) голос пуст — НЕ отказ: Live строит референс из самого ролика
+        // (авто-клон, как в офлайн-пайплайне). Раньше здесь стоял отказ
+        // «голос не выбран», и без ручного WAV озвучки не было вовсе.
+        let empty = dub_reason_for(false, Some(true), "   ");
+        check(
+            "voice empty → None (авто-клон из ролика)",
+            empty.is_none(),
+            format!("{empty:?}"),
+        );
+        // 4) файла нет — причина с путём (протухший localStorage).
+        let missing = dub_reason_for(false, Some(true), "C:/нет-такого-голоса.wav").unwrap_or_default();
+        check(
+            "voice file missing → «файл голоса не найден» + путь",
+            missing.contains("не найден") && missing.contains("нет-такого-голоса"),
+            format!("{missing:?}"),
+        );
+        // 5) всё в порядке → дубляж разрешён.
+        let tmp = deedub_lib::paths::temp_dir().join("test_voice_exists.wav");
+        let _ = std::fs::write(&tmp, b"RIFF");
+        check(
+            "существующий файл → None (дубляж запускается)",
+            dub_reason_for(false, Some(true), &tmp.to_string_lossy()).is_none(),
+            format!("{:?}", dub_reason_for(false, Some(true), &tmp.to_string_lossy())),
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    // ── Диагностика yt-dlp: байты в CP1251 не должны стирать stderr ────────
+    println!("read_pipe_lossy (yt-dlp stderr):");
+    {
+        // Реальный хвост yt-dlp 02.12.26: апостроф 0x92 (CP1251) в «you’re».
+        // Старый read_to_string падал на нём, unwrap_or_default() отдавал
+        // пустую строку → «нет диагностики» вместо «Sign in to confirm…».
+        let mut raw = b"ERROR: [youtube] q1v4IuOoWiI: Sign in to confirm you".to_vec();
+        raw.push(0x92);
+        raw.extend_from_slice(b"re not a bot.");
+        let text = deedub_lib::live::ytdlp::read_pipe_lossy(&mut std::io::Cursor::new(raw));
+        check(
+            "CP1251-апостроф не стирает диагностику",
+            text.contains("Sign in to confirm") && text.contains("not a bot"),
+            format!("получено: {text:?}"),
+        );
+        let text2 = deedub_lib::live::ytdlp::read_pipe_lossy(&mut std::io::Cursor::new(
+            b"WARNING: something\n".to_vec(),
+        ));
+        check(
+            "чистый UTF-8 читается как есть",
+            text2 == "WARNING: something\n",
+            format!("получено: {text2:?}"),
+        );
+        // Бот-чек — это не сырой stderr, а понятное действие юзеру.
+        let mut raw2 = b"ERROR: [youtube] q1v4IuOoWiI: Sign in to confirm you".to_vec();
+        raw2.push(0x92);
+        raw2.extend_from_slice(b"re not a bot. Use --cookies-from-browser");
+        let text3 = deedub_lib::live::ytdlp::read_pipe_lossy(&mut std::io::Cursor::new(raw2));
+        let hint = deedub_lib::live::ytdlp::bot_check_hint(&text3);
+        check(
+            "бот-чек → подсказка про кукисы",
+            hint.as_deref().map(|h| h.contains("Забрать кукисы")).unwrap_or(false),
+            format!("hint={hint:?}"),
+        );
+        check(
+            "обычная ошибка не считается бот-чеком",
+            deedub_lib::live::ytdlp::bot_check_hint("ERROR: Video unavailable").is_none(),
+            "ложное срабатывание".into(),
+        );
+    }
 
     println!();
     if FAILED.load(Ordering::Relaxed) {

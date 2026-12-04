@@ -108,7 +108,8 @@ pub fn transcribe(ctx: PipelineContext) -> Result<PipelineContext> {
         ws_port: 0,
         ..Default::default()
     };
-    let port = crate::block_on(state.stt.ensure(app, &settings))
+    let cfg_dir = plugin_speech_gen_engine::config_dir(app);
+    let port = crate::block_on(state.stt.ensure(&cfg_dir, &settings))
         .map_err(|e| anyhow::anyhow!("STT: запуск движка: {e}"))?;
     log::info!("STT: CrispASR parakeet на порту {port}");
 
@@ -162,7 +163,7 @@ pub fn transcribe(ctx: PipelineContext) -> Result<PipelineContext> {
     })();
 
     let subtitle_chunks = subtitle_chunks?;
-    crate::block_on(state.stt.stop(app));
+    crate::block_on(state.stt.stop());
     log::info!("STT: движок остановлен");
 
     let mut final_chunks = split_long_chunks(subtitle_chunks);

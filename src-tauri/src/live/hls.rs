@@ -28,9 +28,10 @@ const PERSISTED_QUERY_HASH: &str =
 /// HTTP-клиент live-сессии: таймаут + опциональный прокси (SOCKS5/HTTP —
 /// совет специалиста §8 в.9: значительная часть РФ-пользователей гонит трафик
 /// через локальный Sing-box/Nekoray порт).
-pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+///
+/// Общая часть всех клиентов: прокси и User-Agent.
+fn base_builder(proxy: Option<&str>) -> Result<reqwest::ClientBuilder, String> {
     let mut b = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeeDub/1.0");
     if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
         let pr = reqwest::Proxy::all(p).map_err(|e| {
@@ -40,10 +41,19 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
         b = b.proxy(pr);
         log::info!("Live: сетевые запросы через прокси {p}");
     }
-    b.build().map_err(|e| {
-        net_log::log_net_fail("client", "http://client-build", &e);
-        format!("Не удалось создать HTTP-клиент: {e}")
-    })
+    Ok(b)
+}
+
+fn build_error(e: reqwest::Error) -> String {
+    net_log::log_net_fail("client", "http://client-build", &e);
+    format!("Не удалось создать HTTP-клиент: {e}")
+}
+
+pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client, String> {
+    base_builder(proxy)?
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(build_error)
 }
 
 /// Клиент с заголовками от yt-dlp (браузерный UA и пр.) — для url-сессий:
@@ -53,17 +63,7 @@ pub fn build_client_with(
     proxy: Option<&str>,
     headers: &[(String, String)],
 ) -> Result<reqwest::Client, String> {
-    let mut b = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) DeeDub/1.0");
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        let pr = reqwest::Proxy::all(p).map_err(|e| {
-            net_log::log_net_fail("proxy", p, &e);
-            format!("Некорректный прокси {p}: {e}")
-        })?;
-        b = b.proxy(pr);
-        log::info!("Live: сетевые запросы через прокси {p}");
-    }
+    let mut b = base_builder(proxy)?.timeout(std::time::Duration::from_secs(15));
     if !headers.is_empty() {
         let mut hm = reqwest::header::HeaderMap::new();
         for (k, v) in headers {
@@ -76,10 +76,43 @@ pub fn build_client_with(
         }
         b = b.default_headers(hm);
     }
-    b.build().map_err(|e| {
-        net_log::log_net_fail("client", "http://client-build", &e);
-        format!("Не удалось создать HTTP-клиент: {e}")
-    })
+    b.build().map_err(build_error)
+}
+
+/// Клиент Range-прокси `/media` и `/audio`.
+///
+/// Отдельный от `build_client_with`, потому что `.timeout(15s)` там — дедлайн
+/// на ВЕСЬ запрос, включая чтение тела. Манифесту и GQL этого хватает, а
+/// 2-МБ окно с googlevideo на медленном канале не укладывалось в 15 с: каждое
+/// Range-тело обрывалось по таймауту, плеер получал 502 и вставал намертво
+/// (инцидент 04.12.26: видео и оригинальный звук замерли на 17 с, `<audio>`
+/// бесконечно повторял один фрагмент).
+///
+/// Здесь: дедлайн — 120 с на запрос (потолок для окна `MEDIA_CHUNK`, а не
+/// скорость канала), плюс `read_timeout` 30 с, который ловит именно «поток
+/// замолчал на середине» — то, что общий таймаут ловил бы только в конце.
+pub fn build_media_client(
+    proxy: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<reqwest::Client, String> {
+    use std::time::Duration;
+    let mut b = base_builder(proxy)?
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(120));
+    if !headers.is_empty() {
+        let mut hm = reqwest::header::HeaderMap::new();
+        for (k, v) in headers {
+            if let (Ok(name), Ok(val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                hm.insert(name, val);
+            }
+        }
+        b = b.default_headers(hm);
+    }
+    b.build().map_err(build_error)
 }
 
 pub struct ResolvedStream {

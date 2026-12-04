@@ -48,11 +48,12 @@ pub struct ServerShared {
     pub http: reqwest::Client,
 }
 
-pub async fn spawn(shared: Arc<ServerShared>) -> Result<u16, String> {
+pub async fn spawn(shared: Arc<ServerShared>, cancel: Arc<std::sync::atomic::AtomicBool>) -> Result<u16, String> {
     let app = Router::new()
         .route("/live.m3u8", get(playlist_handler))
         .route("/seg/{file}", get(seg_handler))
         .route("/tts/{file}", get(tts_handler))
+        .route("/dub/{file}", get(dub_handler))
         .route("/audio", get(audio_proxy_handler))
         .route("/media", get(media_handler))
         .with_state(shared);
@@ -66,8 +67,27 @@ pub async fn spawn(shared: Arc<ServerShared>) -> Result<u16, String> {
         .port();
 
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
+        // Э0.4: сервер обязан УМЕРЕТЬ вместе с сессией. Раньше задача
+        // `axum::serve` жила вечно (JoinHandle выбрасывался), и каждый
+        // Start/Stop оставлял слушающий сокет + держал Arc<ServerShared>
+        // с папкой сессии. Graceful shutdown по cancel закрывает accept-loop
+        // и даёт доиграть текущим ответам.
+        let shutdown = async move {
+            use std::sync::atomic::Ordering;
+            loop {
+                if cancel.load(Ordering::SeqCst) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        };
+        if let Err(e) = axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown)
+            .await
+        {
             log::error!("Live: loopback-сервер упал: {e}");
+        } else {
+            log::info!("Live: loopback-сервер остановлен");
         }
     });
     log::info!("Live: loopback-сервер на 127.0.0.1:{port}");
@@ -174,11 +194,68 @@ async fn tts_handler(State(sh): State<Arc<ServerShared>>, Path(file): Path<Strin
     }
 }
 
+/// `p_NNNNNNNN.wav` — имя файла dub-слоя кэша (Э3). Только цифры в основе:
+/// никакого path traversal из URL. Длина 8..=12: `{:08}` — это МИНИМУМ, и у
+/// ролика длиннее 27 часов миллисекунд становится больше восьми.
+pub fn is_dub_file_name(f: &str) -> bool {
+    let Some(stem) = f.strip_suffix(".wav") else {
+        return false;
+    };
+    match stem.strip_prefix("p_") {
+        Some(num) => {
+            (8..=12).contains(&num.len()) && num.bytes().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
+}
+
+/// WAV из dub-слоя кэша: `http://…/dub/p_<ms>.wav`. Повторное открытие
+/// ролика не запускает TTS — фронт ставит URL из манифеста прямо в очередь.
+async fn dub_handler(State(sh): State<Arc<ServerShared>>, Path(file): Path<String>) -> Response {
+    if !is_dub_file_name(&file) {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(axum::body::Body::from("bad dub name"))
+            .unwrap_or_else(|_| empty_500());
+    }
+    let dir = match crate::live::cache::current_dub_dir() {
+        Some(d) => d,
+        None => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(axum::body::Body::from("dub cache off"))
+                .unwrap_or_else(|_| empty_500())
+        }
+    };
+    let _ = &sh; // state нужен для единой сигнатуры роутера
+    match tokio::fs::read(dir.join(&file)).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .header(header::CONTENT_TYPE, "audio/wav")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(axum::body::Body::from(bytes))
+            .unwrap_or_else(|_| empty_500()),
+        Err(_) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(axum::body::Body::from("dub gone"))
+            .unwrap_or_else(|_| empty_500()),
+    }
+}
+
 /// Размер чанка /media: плеер просит «bytes=N-» (до конца файла), в память
-/// целиком не годится (многочасовые подкасты) — отдаём частями по 2 МиБ
+/// целиком не годится (многочасовые подкасты) — отдаём частями
 /// (RFC 7233: сервер вправе закрыть диапазон раньше с корректным
 /// Content-Range, браузер запросит продолжение).
-const MEDIA_CHUNK: u64 = 2 * 1024 * 1024;
+///
+/// 512 КиБ, а не 2 МиБ: прокси буферизует чанк целиком перед ответом, и на
+/// медленном googlevideo 2-МБ окно не успевало скачаться до таймаута —
+/// плеер стоял, `<audio>` повторял один фрагмент (инцидент 04.12.26). При
+/// 512 КиБ достаточно ~4 КБ/с, чтобы уложиться в дедлайн медиа-клиента.
+const MEDIA_CHUNK: u64 = 512 * 1024;
 
 /// Полная цепочка причин ошибки (reqwest: to_string() даёт только верх
 /// «error sending request», причина DNS/TLS/connect — в source()-цепочке;
@@ -201,11 +278,14 @@ async fn media_handler(
 ) -> Response {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
-    let cors = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
     // YouTube-VOD (12.11.26): проксируем удалённое видео с Range до проверки
     // локального файла (взаимоисключающие источники).
     if let Some(rm) = sh.remote.read().await.clone() {
         let ctype = if rm.video_url.contains("mime=audio") { "audio/mp4" } else { "video/mp4" };
+        log::info!(
+            "Live: /media запрос (range={:?}) → ctype={ctype}",
+            headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        );
         return proxy_range(&sh, rm.video_url, rm.headers, &headers, ctype).await;
     }
     let Some(path) = sh.local_file.read().await.clone() else {
@@ -299,7 +379,12 @@ async fn audio_proxy_handler(
     State(sh): State<Arc<ServerShared>>,
     headers: axum::http::HeaderMap,
 ) -> Response {
+    log::info!(
+        "Live: /audio запрос (range={:?})",
+        headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    );
     let Some(rm) = sh.remote.read().await.clone() else {
+        log::warn!("Live: /audio — remote-медиа не настроен (404)");
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
@@ -307,13 +392,24 @@ async fn audio_proxy_handler(
             .unwrap_or_else(|_| empty_500());
     };
     let Some(url) = rm.audio_url else {
+        log::warn!("Live: /audio — separate audio_url нет (мукс-видео без /audio)");
         return Response::builder()
             .status(StatusCode::NOT_FOUND)
             .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
             .body(axum::body::Body::from("audio not available"))
             .unwrap_or_else(|_| empty_500());
     };
-    proxy_range(&sh, url, rm.headers, &headers, "audio/mp4").await
+    // Content-Type по реальному контейнеру потока: YouTube-VOD отдаёт аудио
+    // как WebM/opus (fmt 251), а не mp4. Chromium/WebView2 играет и под
+    // неверным MIME, но декодер выбирается по type в <source>/error-логах,
+    // и диагностика «тишины» без верного заголовка слепая (12.11.26).
+    let ctype = if url.contains("mime=audio%2Fwebm") || url.contains("mime=audio/webm") {
+        "audio/webm"
+    } else {
+        "audio/mp4"
+    };
+    log::info!("Live: /audio → upstream ctype={ctype}");
+    proxy_range(&sh, url, rm.headers, &headers, ctype).await
 }
 
 /// Range-прокси на удалённый медиа-поток: плеер просит bytes=N-, мы запрашиваем
@@ -326,8 +422,6 @@ async fn proxy_range(
     in_headers: &axum::http::HeaderMap,
     ctype: &'static str,
 ) -> Response {
-    let cors = [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")];
-
     // Диапазон плеера: только bytes=N- (суффиксный/парный — с начала).
     let mut start: u64 = 0;
     if let Some(rv) = in_headers
@@ -342,45 +436,73 @@ async fn proxy_range(
     }
 
     let end = start.saturating_add(MEDIA_CHUNK - 1);
-    let mut req = sh
-        .http
-        .get(&url)
-        .header(header::RANGE, format!("bytes={start}-{end}"));
-    for (k, v) in &hdrs {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    let up = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            crate::live::net_log::log_net_fail("media-proxy", &url, &err_chain(&e));
+    // До 3 попыток: googlevideo рвёт соединение на середине тела (04.12.26 —
+    // `/audio` умирал с `FFmpegDemuxer: data source error` и не восстанавливался:
+    // ровно один обрыв чтения убивал звук до конца сессии).
+    let mut got: Option<(Option<String>, Vec<u8>)> = None;
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        let mut req = sh
+            .http
+            .get(&url)
+            .header(header::RANGE, format!("bytes={start}-{end}"));
+        for (k, v) in &hdrs {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let up = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("send: {}", err_chain(&e));
+                crate::live::net_log::log_net_fail("media-proxy", &url, &err_chain(&e));
+                continue;
+            }
+        };
+        // Э0.7: upstream ОБЯЗАН ответить 206 на Range. 200 = сервер проигнорировал
+        // Range и отдаёт ВЕСЬ файл: `up.bytes()` тогда тянул гигабайты в RAM
+        // (OOM) и отдавал плееру мусор с неверным Content-Range. Явно режем.
+        let up_status = up.status();
+        if up_status != StatusCode::PARTIAL_CONTENT {
+            log::warn!(
+                "Live: /audio|/media апстрим вернул HTTP {up_status} вместо 206 на range {start}-{end} — \
+                 прокси не поддерживает Range, отдаю 502"
+            );
             return Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(axum::body::Body::from(format!("upstream error: {e}")))
+                .body(axum::body::Body::from(format!(
+                    "upstream HTTP {up_status} (Range не поддержан)"
+                )))
                 .unwrap_or_else(|_| empty_500());
         }
-    };
-    if !up.status().is_success() {
-        let st = up.status();
-        return Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(axum::body::Body::from(format!("upstream HTTP {st}")))
-            .unwrap_or_else(|_| empty_500());
+        let cr = up
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        match up.bytes().await {
+            Ok(b) => {
+                got = Some((cr, b.to_vec()));
+                break;
+            }
+            Err(e) => {
+                last_err = format!("body: {}", err_chain(&e));
+                crate::live::net_log::log_net_fail("media-proxy-body", &url, &err_chain(&e));
+                continue;
+            }
+        }
     }
-    let cr = up
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let bytes = match up.bytes().await {
-        Ok(b) => b,
-        Err(e) => {
-            crate::live::net_log::log_net_fail("media-proxy-body", &url, &err_chain(&e));
+    let (cr, bytes) = match got {
+        Some(v) => v,
+        None => {
             return Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-                .body(axum::body::Body::from("upstream body error"))
+                .body(axum::body::Body::from(format!(
+                    "upstream body error: {last_err}"
+                )))
                 .unwrap_or_else(|_| empty_500());
         }
     };
@@ -393,6 +515,13 @@ async fn proxy_range(
         .header(header::CACHE_CONTROL, "no-store");
     rb = match cr {
         Some(v) => rb.header(header::CONTENT_RANGE, v),
+        None if bytes.is_empty() => rb.header(
+            header::CONTENT_RANGE,
+            format!("bytes */0"),
+        ),
+        // Э0.7: `start + len - 1` при пустом теле уходил в underflow
+        // (u64 panic в debug / мусор в release). Пустой диапазон — валидный
+        // ответ «bytes */N» (unsatisfied range), без вычитания.
         None => rb.header(
             header::CONTENT_RANGE,
             format!("bytes {start}-{}/*", start + bytes.len() as u64 - 1),

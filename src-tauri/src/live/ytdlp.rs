@@ -39,6 +39,37 @@ pub async fn resolve_hls_url(
         .map_err(|e| format!("yt-dlp поток: {e}"))?
 }
 
+/// cookies.txt для yt-dlp из настроек плагина (SSOT — `saved_cookies_path`).
+/// Бот-чек YouTube («Sign in to confirm you’re not a bot») на части VOD без
+/// кукисов не проходится (замер 02.12.26). Плагин уже умеет «Забрать кукисы»;
+/// live-резолвер их не передавал — теперь передаёт, если файл есть.
+fn cookie_args(app: &AppHandle) -> Option<PathBuf> {
+    let cfg = plugin_ytdlp_wrapper::engine::load_config(app);
+    if let Some(f) = cfg.cookies_file.as_deref().filter(|s| !s.trim().is_empty()) {
+        let p = PathBuf::from(f);
+        if p.exists() {
+            return Some(p);
+        }
+        log::warn!("Live: cookies_file из настроек не найден: {}", p.display());
+    }
+    let saved = plugin_ytdlp_wrapper::browser_cookies::saved_cookies_path(app);
+    if saved.exists() {
+        return Some(saved);
+    }
+    None
+}
+
+/// Ошибка бот-чека YouTube → понятное действие вместо сырого stderr.
+pub fn bot_check_hint(stderr: &str) -> Option<String> {
+    let needs_login =
+        stderr.contains("Sign in to confirm") || stderr.contains("not a bot");
+    needs_login.then(|| {
+        "YouTube требует подтвердить, что вы не робот (бот-чек). Откройте настройки \
+         загрузчика yt-dlp и нажмите «Забрать кукисы», затем повторите запуск."
+            .to_string()
+    })
+}
+
 /// Путь к yt-dlp (та же логика, что у команд плагина): конфиг → папка рядом
 /// с exe → «yt-dlp» из PATH.
 /// Убийство yt-dlp, переживающего TerminateProcess (PyInstaller-обёртка):
@@ -65,9 +96,19 @@ fn kill_ytdlp_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Прочитать весь вывод пайпа, декодируя байты lossy-UTF-8. yt-dlp пишет в
+/// консольной кодировке ОС (CP866/CP1251): `read_to_string` падал на первом же
+/// не-UTF8 байте, ошибку глотал `unwrap_or_default()`, и юзер видел «нет
+/// диагностики» вместо реальной причины (02.12.26: апостроф 0x92 в
+/// «you’re not a bot» стирал весь текст).
+pub fn read_pipe_lossy(pipe: &mut impl Read) -> String {
+    let mut bytes = Vec::new();
+    let _ = pipe.read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn ytdlp_exe(app: &AppHandle) -> PathBuf {
     use tauri::Manager;
-
     let cfg = plugin_ytdlp_wrapper::engine::load_config(app);
     let dir = match cfg.ytdlp_dir.as_deref() {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
@@ -94,6 +135,9 @@ fn resolve_blocking(app: &AppHandle, url: &str, proxy: Option<&str>) -> Result<S
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
         cmd.args(["--proxy", p]);
     }
+    if let Some(cookies) = cookie_args(app) {
+        cmd.arg("--cookies").arg(cookies);
+    }
     cmd.arg(url);
 
     #[cfg(windows)]
@@ -113,17 +157,9 @@ fn resolve_blocking(app: &AppHandle, url: &str, proxy: Option<&str>) -> Result<S
     // буфер пайпа — без дренажа ребёнок блокируется на записи и не выходит
     // (замер 20.11: ручной -J 2.4 с, в приложении — вечно).
     let mut stdout_pipe = child.stdout.take().unwrap();
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout_pipe.read_to_string(&mut buf);
-        buf
-    });
+    let stdout_thread = std::thread::spawn(move || read_pipe_lossy(&mut stdout_pipe));
     let mut stderr_pipe = child.stderr.take().unwrap();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr_pipe.read_to_string(&mut buf);
-        buf
-    });
+    let stderr_thread = std::thread::spawn(move || read_pipe_lossy(&mut stderr_pipe));
 
     // Ждём выхода с таймаутом (yt-dlp может зависнуть на живом стриме).
     let started = Instant::now();
@@ -149,15 +185,19 @@ fn resolve_blocking(app: &AppHandle, url: &str, proxy: Option<&str>) -> Result<S
     if !status.success() {
         let tail = stderr.lines().rev().take(3).collect::<Vec<_>>();
         let tail = tail.into_iter().rev().collect::<Vec<_>>().join("; ");
-        return Err(format!(
+        let msg = format!(
             "yt-dlp не смог разрешить ссылку (exit {}): {}",
             status.code().unwrap_or(-1),
-            if tail.is_empty() {
-                "нет диагностики".to_string()
-            } else {
-                tail
-            }
-        ));
+            bot_check_hint(&stderr).unwrap_or_else(|| {
+                if tail.is_empty() {
+                    "нет диагностики".to_string()
+                } else {
+                    tail
+                }
+            })
+        );
+        log::error!("Live: {msg} | stderr {stderr:?} | stdout {} байт", stdout.len());
+        return Err(msg);
     }
 
     // yt-dlp может вернуть несколько строк (видео+аудио раздельно) — для
@@ -175,6 +215,9 @@ fn resolve_blocking(app: &AppHandle, url: &str, proxy: Option<&str>) -> Result<S
 #[derive(Debug, Clone)]
 pub struct UrlInfo {
     pub is_live: bool,
+    /// Название ролика (yt-dlp `title`) — заголовок в кэше/статусе. Пусто,
+    /// если yt-dlp его не вернул.
+    pub title: String,
     /// Живой стрим: HLS-манифест (muxed-вариант). None для VOD.
     pub hls_url: Option<String>,
     /// VOD: аудио-поток (или мукс, если раздельного нет).
@@ -185,6 +228,10 @@ pub struct UrlInfo {
     /// reverse-proxy. Часто пусты: googlevideo web-класса отвечает и без
     /// них (проверено curl 206 на свежем URL).
     pub headers: Vec<(String, String)>,
+    /// Длительность ролика, с (VOD; у live 0/None). База для процентов
+    /// прогрева и холста dub-дорожки — без неё бэкенд не знает длину ролика
+    /// и UI считал проценты от длины HLS-сегмента.
+    pub duration_s: f64,
 }
 
 /// JSON-ответ `yt-dlp -J` (нужны только эти поля).
@@ -192,6 +239,12 @@ pub struct UrlInfo {
 struct JInfo {
     #[serde(default)]
     is_live: bool,
+    /// Название ролика — заголовок кэша и статуса Live.
+    #[serde(default)]
+    title: String,
+    /// Длительность ролика (с). У живого стрима null/отсутствует.
+    #[serde(default)]
+    duration: Option<f64>,
     #[serde(default)]
     protocol: String,
     #[serde(default)]
@@ -300,10 +353,12 @@ fn url_info_from_json(raw: &str) -> Result<UrlInfo, String> {
             if has_video(&f) && has_audio(&f) {
                 return Ok(UrlInfo {
                     is_live: true,
+                    title: j.title.clone(),
                     hls_url: Some(j.url.clone()),
                     audio_url: None,
                     video_url: None,
                     headers: hdrs(&j.http_headers),
+                    duration_s: 0.0,
                 });
             }
         }
@@ -314,10 +369,12 @@ fn url_info_from_json(raw: &str) -> Result<UrlInfo, String> {
         {
             return Ok(UrlInfo {
                 is_live: true,
+                title: j.title.clone(),
                 hls_url: Some(m.url.clone()),
                 audio_url: None,
                 video_url: None,
                 headers: hdrs(&m.http_headers),
+                duration_s: 0.0,
             });
         }
         if !j.requested_formats.is_empty() {
@@ -388,10 +445,12 @@ fn url_info_from_json(raw: &str) -> Result<UrlInfo, String> {
     }
     Ok(UrlInfo {
         is_live: false,
+        title: j.title.clone(),
         hls_url: None,
         audio_url,
         video_url,
         headers,
+        duration_s: j.duration.unwrap_or(0.0),
     })
 }
 
@@ -411,6 +470,10 @@ fn run_ytdlp_json(
     if let Some(p) = proxy.filter(|s| !s.trim().is_empty()) {
         cmd.args(["--proxy", p]);
     }
+    let cookies = cookie_args(app);
+    if let Some(c) = cookies.as_ref() {
+        cmd.arg("--cookies").arg(c);
+    }
     cmd.arg(url);
 
     #[cfg(windows)]
@@ -428,18 +491,16 @@ fn run_ytdlp_json(
 
     // Дренаж обоих пайпов параллельно (см. resolve_blocking: без него ребёнок
     // блокируется на записи stdout и мой kill не спасает).
+    //
+    // Читаем БАЙТЫ, а не String: yt-dlp пишет в консольной кодировке ОС
+    // (CP866/CP1251), и `read_to_string` на первом же 0x92 возвращает Err —
+    // его глотал `unwrap_or_default()`, stderr становился ПУСТЫМ и юзер
+    // видел «нет диагностики» вместо реальной причины (замер 02.12.26:
+    // «Sign in to confirm you’re not a bot» терялся из-за апострофа 0x92).
     let mut stdout_pipe = child.stdout.take().unwrap();
-    let stdout_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout_pipe.read_to_string(&mut buf);
-        buf
-    });
+    let stdout_thread = std::thread::spawn(move || read_pipe_lossy(&mut stdout_pipe));
     let mut stderr_pipe = child.stderr.take().unwrap();
-    let stderr_thread = std::thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr_pipe.read_to_string(&mut buf);
-        buf
-    });
+    let stderr_thread = std::thread::spawn(move || read_pipe_lossy(&mut stderr_pipe));
 
     let started = Instant::now();
     let status = loop {
@@ -464,15 +525,26 @@ fn run_ytdlp_json(
     if !status.success() {
         let tail = stderr.lines().rev().take(3).collect::<Vec<_>>();
         let tail = tail.into_iter().rev().collect::<Vec<_>>().join("; ");
-        return Err(format!(
+        let msg = format!(
             "yt-dlp не смог разобрать ссылку (exit {}): {}",
             status.code().unwrap_or(-1),
-            if tail.is_empty() {
-                "нет диагностики".to_string()
-            } else {
-                tail
-            }
-        ));
+            bot_check_hint(&stderr).unwrap_or_else(|| {
+                if tail.is_empty() {
+                    "нет диагностики".to_string()
+                } else {
+                    tail
+                }
+            })
+        );
+        // Раньше ошибка уходила только в Err → UI: в логе её не было вовсе.
+        // Плюс stdout бывает непустым при провале (частичный JSON) — пишем и
+        // его хвост, иначе «нет диагностики» нечем разбирать.
+        log::error!(
+            "Live: {msg} | stderr {stderr:?} | stdout {} байт: {}",
+            stdout.len(),
+            stdout.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("; ")
+        );
+        return Err(msg);
     }
     Ok(stdout)
 }
@@ -480,6 +552,24 @@ fn run_ytdlp_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Регресс 02.12.26: stderr yt-dlp в CP1251 не должен превращаться в
+    /// «нет диагностики». Раньше read_to_string падал на 0x92 (апостроф).
+    #[test]
+    fn pipe_reader_keeps_cp1251_diagnostics() {
+        // «you’re» с 0x92 внутри + ASCII вокруг — реальный stderr yt-dlp.
+        let mut raw = b"ERROR: [youtube] q1v4IuOoWiI: Sign in to confirm you".to_vec();
+        raw.push(0x92);
+        raw.extend_from_slice(b"re not a bot.");
+        let mut cur = std::io::Cursor::new(raw);
+        let text = read_pipe_lossy(&mut cur);
+        assert!(text.contains("Sign in to confirm"), "диагностика потеряна: {text}");
+        assert!(text.contains("not a bot"), "хвост строки потерян: {text}");
+        // Бот-чек распознаётся как действие для юзера, а не сырой stderr.
+        let hint = bot_check_hint(&text).expect("бот-чек должен распознаться");
+        assert!(hint.contains("Забрать кукисы"), "нет подсказки: {hint}");
+        assert!(bot_check_hint("ERROR: Video unavailable").is_none());
+    }
 
     /// YouTube-VOD 2026 (замер q1v4IuOoWiI): is_live=false, но топ-левел
     /// protocol="m3u8_native+https", муксных https нет — только раздельные.

@@ -56,6 +56,14 @@ path = "src/bin/test_gender_fixtures.rs"
 name = "test-live-playlist"
 path = "src/bin/test_live_playlist.rs"
 
+[[bin]]
+name = "test-cache"
+path = "src/bin/test_cache.rs"
+
+[[bin]]
+name = "test-warm-policy"
+path = "src/bin/test_warm_policy.rs"
+
 [build-dependencies]
 tauri-build = { version = "2.0.0", features = [] }
 
@@ -92,6 +100,9 @@ thiserror = "1.0"
 toml = "0.8"
 dirs = "6.0"
 hound = "3.5"
+# SHA-256 для ключей слоёного кэша Live (Э3): хэш содержимого voice.wav и
+# короткие хэши имён слоёв. Версия 0.10 уже в Cargo.lock транзитивно.
+sha2 = "0.10"
 
 regex = "1.10"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "net", "sync", "fs", "io-util"] }

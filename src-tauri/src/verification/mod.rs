@@ -82,6 +82,10 @@ pub fn verify_with_session(
     let mut fail_count = 0;
     // Последние 3 обработанные пары (EN, RU) — для prev-контекста строгого ретрая
     let mut prev_pairs: Vec<(String, String)> = Vec::new();
+    // Все уже принятые RU-тексты этого прохода: повтор предыдущей реплики —
+    // дефект, а не перевод. 1.8B (Hy-MT3) в chat-формате копировала прошлые
+    // чанки вместо текущего входа, и assess это не ловил.
+    let mut seen_ru: Vec<String> = Vec::new();
     // Формат промпта ретрая: вычисляется один раз на весь проход, см. ниже.
     let mut prompt_style: Option<crate::translation::PromptStyle> = None;
 
@@ -96,10 +100,14 @@ pub fn verify_with_session(
         let en = matched_en.get(i).map(|s| s.as_str()).unwrap_or("");
 
         let duration = chunk.end_sec - chunk.start_sec;
-        let issues = assess(&chunk.text, en, duration);
+        let mut issues = assess(&chunk.text, en, duration);
+        if is_duplicate_seen(&chunk.text, &seen_ru) {
+            issues.push("duplicate_prev");
+        }
 
         if issues.is_empty() {
             ok_count += 1;
+            seen_ru.push(chunk.text.clone());
             prev_pairs.push((en.to_string(), chunk.text.clone()));
             if prev_pairs.len() > 3 {
                 prev_pairs.remove(0);
@@ -157,10 +165,13 @@ pub fn verify_with_session(
             // последней генерации: после первой попытки исходный список уже не
             // описывает то, что модель вернула (и могла исправить одно и
             // сломать другое).
-            let defects: Vec<String> = assess(&chunk.text, en, duration)
+            let mut defects: Vec<String> = assess(&chunk.text, en, duration)
                 .iter()
                 .map(|c| issue_hint(c))
                 .collect();
+            if is_duplicate_seen(&chunk.text, &seen_ru) {
+                defects.push(issue_hint("duplicate_prev"));
+            }
             let messages = build_strict_messages(
                 en,
                 &gender,
@@ -180,7 +191,10 @@ pub fn verify_with_session(
                 "VERIFY: [{}] attempt {} → cleaned='{}'",
                 i, attempt, cleaned.chars().take(80).collect::<String>(),
             );
-            if !cleaned.is_empty() && assess(&cleaned, en, duration).is_empty() {
+            if !cleaned.is_empty()
+                && assess(&cleaned, en, duration).is_empty()
+                && !is_duplicate_seen(&cleaned, &seen_ru)
+            {
                 fixed = Some(cleaned);
                 break;
             }
@@ -189,6 +203,7 @@ pub fn verify_with_session(
         match fixed {
             Some(ok) => {
                 chunk.text = ok;
+                seen_ru.push(chunk.text.clone());
                 retry_count += 1;
                 log::info!(
                     "VERIFY: [{}] RETRY OK → '{}'",
@@ -257,6 +272,25 @@ fn en_is_complete(en: &str) -> bool {
 }
 
 /// Возвращает причину мусора (непустой вектор), либо пустой если всё ок.
+/// Копия уже принятого перевода другого чанка — дефект, а не перевод.
+///
+/// Сравнение по нормализованному тексту (пробелы/регистр), только для
+/// достаточно длинных фраз (≥15 символов): «Да.» или «Нет.» повторяются
+/// законно. Ошибка класса Hy-MT3 в chat-формате — целые предложения-дубли.
+fn is_duplicate_seen(text: &str, seen: &[String]) -> bool {
+    fn norm(s: &str) -> String {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    let t = norm(text);
+    if t.chars().count() < 15 {
+        return false;
+    }
+    seen.iter().any(|s| norm(s) == t)
+}
+
 fn assess(text: &str, en: &str, duration: f64) -> Vec<&'static str> {
     let mut issues: Vec<&'static str> = Vec::new();
     let trimmed = text.trim();
@@ -416,6 +450,10 @@ fn extract_gender(ctx: &PipelineContext, chunk: &SubtitleChunk) -> String {
 /// вроде «9.5» цифрами переживали ретрай, а счётчик RETRY оставался нулевым.
 fn issue_hint(code: &str) -> String {
     match code {
+        "duplicate_prev" => "The previous attempt repeated a translation of an EARLIER segment \
+             instead of translating the current source text. Translate only the current segment; \
+             do not copy previous translations."
+            .to_string(),
         "digits_present" => "The previous attempt left digits in the text. Write EVERY number \
              as Russian words, including decimals and ratings (9.5 -> девять и пять десятых)."
             .to_string(),
@@ -492,6 +530,9 @@ fn build_strict_messages(
         }
         crate::translation::PromptStyle::Chat => {
             build_strict_messages_chat(en_text, speaker_gender, prev, next, defects)
+        }
+        crate::translation::PromptStyle::HyMt => {
+            crate::translation::build_messages_hymt(en_text, speaker_gender, defects)
         }
     }
 }

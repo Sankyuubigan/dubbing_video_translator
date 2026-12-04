@@ -68,6 +68,11 @@ pub enum PromptStyle {
     /// огороженном блоке, требования нумерованным списком с метками
     /// «жёсткое»/«мягкое». Без контекста предыдущих пар и lookahead.
     InstTrans,
+    /// Родной формат семейства Hunyuan-MT (Hy-MT3): одна короткая инструкция
+    /// «Translate the following segment into Russian, without additional
+    /// explanation.» + исходник. Ни system, ни истории: 1.8B на нашем chat-
+    /// промпте с 8 парами контекста копировала соседние реплики.
+    HyMt,
 }
 
 impl PromptStyle {
@@ -77,6 +82,7 @@ impl PromptStyle {
     fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "insttrans" | "inst-trans" => Some(PromptStyle::InstTrans),
+            "hymt" | "hy-mt" | "hunyuan" => Some(PromptStyle::HyMt),
             "chat" => Some(PromptStyle::Chat),
             "auto" | "" => None,
             _ => None,
@@ -129,6 +135,12 @@ impl PromptStyle {
                  auto → instTrans (его канонический формат)"
             );
             PromptStyle::InstTrans
+        } else if lower.contains("hy-mt") || lower.contains("hy_mt") || lower.contains("hunyuan") {
+            log::info!(
+                "Перевод: модель {model_path} — семейство Hunyuan-MT, формат промпта \
+                 auto → hymt (короткая инструкция без контекста)"
+            );
+            PromptStyle::HyMt
         } else {
             log::info!("Перевод: модель {model_path} — формат промпта auto → chat");
             PromptStyle::default()
@@ -207,6 +219,39 @@ pub(crate) fn build_messages_insttrans(
     }
     user.push_str("\nOutput only the translation, with no extra explanation.");
 
+    vec![message("user", user)]
+}
+
+/// Родной формат Hunyuan-MT (Hy-MT3): одна короткая инструкция и исходник.
+///
+/// Формат из карточки семейства Hunyuan-MT: никакого system-промпта и никакой
+/// истории — только «Translate the following segment into Russian, without
+/// additional explanation.» и текст. На chat-промпте 1.8B копировала соседние
+/// реплики; instTrans её ещё сильнее ограничивал, но оставался чужим форматом.
+/// ВАЖНО: требования и дефекты ретрая стоят ДО исходника. Всё, что стоит
+/// ПОСЛЕ него, 1.8B воспринимает как часть сегмента и переводит (замер
+/// 02.12: хвост «Оратор — женщина… Пишите числа словами» уехал в перевод).
+pub(crate) fn build_messages_hymt(
+    current_text: &str,
+    speaker_gender: &str,
+    defects: &[String],
+) -> Vec<LlmMessage> {
+    let mut user = String::from(
+        "Translate the following segment into Russian, without additional explanation. ",
+    );
+    user.push_str(&format!(
+        "The speaker is {speaker_gender}: match grammatical gender. Write all numbers as \
+         Russian words (the speech engine cannot read digits). Write every word in full \
+         letters, never mask it with symbols."
+    ));
+    if !defects.is_empty() {
+        user.push_str(" Your previous attempt was rejected. Fix these problems:");
+        for d in defects {
+            user.push_str(&format!(" {d};"));
+        }
+    }
+    user.push_str("\n\n");
+    user.push_str(current_text.trim());
     vec![message("user", user)]
 }
 
@@ -512,6 +557,7 @@ pub fn translate_with_session(
         match prompt_style {
             PromptStyle::Chat => "chat (system + контекст пар EN/RU + lookahead)",
             PromptStyle::InstTrans => "insttrans (источник в блоке, нумерованные требования)",
+            PromptStyle::HyMt => "hymt (родной формат Hunyuan-MT: инструкция + сегмент)",
         }
     );
 
@@ -556,6 +602,7 @@ pub fn translate_with_session(
         let messages = match prompt_style {
             PromptStyle::Chat => build_messages(&chunk.text, &prev_chunks, &next_chunks, speaker_gender),
             PromptStyle::InstTrans => build_messages_insttrans(&chunk.text, speaker_gender, &[]),
+            PromptStyle::HyMt => build_messages_hymt(&chunk.text, speaker_gender, &[]),
         };
 
         let generation = match session.generate(&messages, None) {

@@ -6,17 +6,34 @@
 
 use std::path::{Path, PathBuf};
 
-/// Корень проекта. Поднимаемся от `current_exe()` вверх:
-/// 1) первый предок с существующей папкой `test/`;
+/// Корень проекта. Приоритет:
+/// 0) `CARGO_MANIFEST_DIR` (compile-time `src-tauri`; родитель = корень проекта) —
+///    для локальной сборки это ВСЕГДА наш проект. Без этого общий кэш сборки
+///    (`D:\Programs\cargo-target\release`) ломал резолв: exe лежит там, а рядом
+///    с ним папку `test/` создаёт ЛЮБОЕ приложение из того же кэша, и поиск
+///    «первый предок с test/» возвращал чужой каталог (инцидент 02.12.26:
+///    `test/last_logs.txt` и `temp/` писались в общую папку, логи мешались).
+/// 1) первый предок exe с существующей папкой `test/` — только если рядом есть
+///    маркер нашего проекта (`src-tauri/`), иначе это чужой test/;
 /// 2) иначе первый предок — корень Tauri-проекта (маркер: рядом есть `src-tauri/`);
 /// 3) иначе — папка рядом с exe (упакованный бинарь), либо cwd.
 pub fn project_root() -> PathBuf {
+    // 0) Compile-time корень: src-tauri → родитель. Работает и для exe,
+    //    собранного в общий кэш, и для debug/release в самом проекте.
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .filter(|p| p.join("src-tauri").is_dir() || p.join("test").is_dir());
+    if let Some(root) = manifest_root {
+        return root.to_path_buf();
+    }
     let exe = std::env::current_exe().ok();
     if let Some(exe) = exe.as_ref() {
         let mut tauri_root: Option<PathBuf> = None;
         let mut cur = exe.parent();
         while let Some(dir) = cur {
-            if dir.join("test").is_dir() {
+            // `test/` принимаем только у НАШЕГО проекта: чужой test/ в общем
+            // кэше сборки ловил exe раньше настоящего корня.
+            if dir.join("test").is_dir() && dir.join("src-tauri").is_dir() {
                 return dir.to_path_buf();
             }
             if tauri_root.is_none() && dir.join("src-tauri").is_dir() {
@@ -52,6 +69,12 @@ pub fn temp_file(name: &str) -> PathBuf {
 /// Файл лога последней сессии: `<root>/test/last_logs` (core §2.5.1).
 pub fn last_logs_file() -> PathBuf {
     test_dir().join("last_logs")
+}
+
+/// Зеркало логов плагина (`test/last_logs.txt`). Отдельно от
+/// [`last_logs_file`], потому что плагин пишет именно `.txt`.
+pub fn last_logs_file_txt() -> PathBuf {
+    test_dir().join("last_logs.txt")
 }
 
 fn ensure(dir: PathBuf) -> PathBuf {

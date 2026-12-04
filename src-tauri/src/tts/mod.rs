@@ -347,7 +347,10 @@ pub fn declick_spikes(samples: &mut [f32]) {
 }
 
 /// Вырезает сегмент [start_sec, end_sec) из preloaded-сэмплов и пишет mono WAV.
-fn write_segment_wav(out: &str, sample_rate: u32, samples: &[i16]) -> Result<()> {
+///
+/// `pub(crate)`: тем же писателем пользуется live-TTS, когда строит клон-референс
+/// из аудиопотока сессии — один формат WAV на весь проект (SSOT).
+pub(crate) fn write_segment_wav(out: &str, sample_rate: u32, samples: &[i16]) -> Result<()> {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate,
@@ -378,7 +381,9 @@ fn write_segment_wav(out: &str, sample_rate: u32, samples: &[i16]) -> Result<()>
 /// [0.25, 4.0]. Планировщик отдаёт 1.0, когда речь влезает в окно
 /// натуральной скоростью, и >1 только когда нужно ужимать (см.
 /// `plan_timeline`), поэтому фильтр включается при tempo > 1.02.
-fn fit_and_resample_wav(
+///
+/// `pub(crate)`: ресемплинг референса 16к→24к для live-TTS идёт тем же путём.
+pub(crate) fn fit_and_resample_wav(
     input_wav: &str,
     output_wav: &str,
     tempo: f64,
@@ -833,7 +838,6 @@ pub fn dub(mut ctx: PipelineContext) -> Result<PipelineContext> {
         // Один запуск движка на спикера: все его чанки синтезируются под ним.
         let startup_str = ref24.to_string_lossy().to_string();
         crate::block_on(state.tts.ensure(
-            app,
             &engine_exe,
             &tts_backend,
             &models_dir.to_string_lossy().to_string(),

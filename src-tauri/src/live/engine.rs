@@ -31,6 +31,20 @@ use std::time::{Duration, Instant};
 /// Таймаут готовности движка: parakeet-q4_k грузится секунд десять-двадцать.
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Отладочный VAD-лог CrispASR, который печатается на каждый кусок потока.
+/// На сессии 3 минуты это ~10 400 строк и ~1500 повторов каждой из трёх
+/// функций — реальные ошибки движка в этом шуме не видны. Строки загрузки
+/// модели (`whisper_vad_init_*`) остаются: они редкие и полезные.
+fn noisy_engine_line(line: &str) -> bool {
+    const NOISE: [&str; 3] = [
+        "whisper_vad_detect_speech_impl",
+        "whisper_vad_segments_from_probs",
+        "whisper_vad_segments_from_samples",
+    ];
+    let l = line.trim_start();
+    NOISE.iter().any(|p| l.starts_with(p))
+}
+
 pub struct SttEngine {
     pub child: Child,
     pub ws_port: u16,
@@ -91,10 +105,17 @@ impl SttEngine {
         let mut child = cmd.spawn().map_err(|e| format!("Live-STT: не запустить crispasr: {e}"))?;
 
         // stderr → общий лог (движок пишет загрузку модели и ошибки туда).
+        // VAD-подсистема CrispASR печатает отладочный лог на КАЖДЫЙ кусок
+        // потока — 10407 строк за 3 минуты, в которых реальные ошибки не видны
+        // (инцидент 04.12.26). Механику VAD наш код не использует: фразы
+        // приходят готовыми по live-subs, поэтому эти строки отбрасываем.
         if let Some(stderr) = child.stderr.take() {
             std::thread::spawn(move || {
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().flatten() {
+                    if noisy_engine_line(&line) {
+                        continue;
+                    }
                     log::info!("Live-STT: [crispasr] {line}");
                 }
             });

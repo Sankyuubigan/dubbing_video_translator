@@ -12,7 +12,10 @@ type Stage = "idle" | "select" | "processing" | "done" | "error";
 type Tab = "main" | "live" | "logs" | "settings";
 
 /** Формат промпта перевода. `auto` определяет его по модели (см. PromptStyle в Rust). */
-type PromptStyle = "auto" | "insttrans" | "chat";
+type PromptStyle = "auto" | "insttrans" | "chat" | "hymt";
+
+/** Допустимые значения prompt_style — один список для чтения конфига. */
+const PROMPT_STYLES: readonly string[] = ["auto", "insttrans", "chat", "hymt"];
 
 interface ModelChoice {
   path: string;
@@ -35,7 +38,19 @@ export default function App() {
   const [format, setFormat] = useState<string>("mp4");
   const [enableDubbing, setEnableDubbing] = useState<boolean>(false);
   const [mixVolume, setMixVolume] = useState<number>(15);
+  // Громкость дубляжа — второй независимый ползунок (100 = «как синтезировано»).
+  const [dubVolume, setDubVolume] = useState<number>(100);
   const [promptStyle, setPromptStyle] = useState<PromptStyle>("auto");
+  // Э3: слоёный кэш Live — корень ("" = дефолт ~/.deedub/cache/live) и лимит.
+  // Оба поля ОБЯЗАНЫ уходить в save_config: команда принимает весь структур
+  // целиком, и забытое поле не «останется как было», а пропадёт из файла.
+  const [cacheDir, setCacheDir] = useState<string>("");
+  const [cacheMaxGb, setCacheMaxGb] = useState<number>(20);
+  // Э0.7: автосейв НЕ должен срабатывать до загрузки конфига. Раньше первые
+  // 500 мс после монтирования уходили дефолты (auto, пустой ffmpeg_path,
+  // пустая модель) и перезаписывали реальные настройки в config.toml —
+  // классическая гонка «настройки сбрасываются сами».
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [models, setModels] = useState<ModelChoice[]>([]);
   const [stage, setStage] = useState<Stage>("idle");
   const [progress, setProgress] = useState(0);
@@ -105,25 +120,41 @@ export default function App() {
       output_format: string;
       enable_dubbing: boolean;
       mix_volume: number;
+      dub_volume: number;
       prompt_style: PromptStyle;
       translation_model: string | null;
+      cache_dir: string | null;
+      cache_max_gb: number;
     }>("get_config")
       .then((cfg) => {
         if (cfg.ffmpeg_path) setFfmpegPath(cfg.ffmpeg_path);
         if (cfg.output_format) setFormat(cfg.output_format);
         setEnableDubbing(cfg.enable_dubbing);
         setMixVolume(Math.round(cfg.mix_volume * 100));
+        setDubVolume(
+          Number.isFinite(cfg.dub_volume) ? Math.round(cfg.dub_volume * 100) : 100,
+        );
         setTranslationModel(cfg.translation_model || "");
+        // Э3: настройки кэша Live. Пустая строка = дефолтный корень
+        // (~/.deedub/cache/live) — в конфиг пишем null, не "".
+        setCacheDir(cfg.cache_dir || "");
+        setCacheMaxGb(Number.isFinite(cfg.cache_max_gb) ? cfg.cache_max_gb : 20);
         // Значение из старой копии config.toml может быть любым мусором —
         // тогда оставляем auto, а не пишем мусор обратно в конфиг.
-        if (["auto", "insttrans", "chat"].includes(cfg.prompt_style)) {
+        if (PROMPT_STYLES.includes(cfg.prompt_style)) {
           setPromptStyle(cfg.prompt_style);
         }
+        setConfigLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Конфиг не прочитан — автосейв включать НЕЛЬЗЯ: он перезапишет
+        // config.toml дефолтами и «сотрёт» настройки пользователя.
+        console.error("get_config не удался — автосейв отключён до перезагрузки");
+      });
   }, []);
 
   useEffect(() => {
+    if (!configLoaded) return;
     const timer = setTimeout(() => {
       // ВНИМАНИЕ: `save_config` принимает весь структур целиком, поэтому здесь
       // обязаны быть ВСЕ поля `AppConfig`. Забытое поле не «останется как
@@ -135,13 +166,16 @@ export default function App() {
           output_format: format,
           enable_dubbing: enableDubbing,
           mix_volume: mixVolume / 100,
+          dub_volume: dubVolume / 100,
           prompt_style: promptStyle,
           translation_model: translationModel || null,
+          cache_dir: cacheDir.trim() || null,
+          cache_max_gb: cacheMaxGb,
         },
       }).catch(() => {});
     }, 500);
     return () => clearTimeout(timer);
-  }, [ffmpegPath, format, enableDubbing, mixVolume, promptStyle, translationModel]);
+  }, [configLoaded, ffmpegPath, format, enableDubbing, mixVolume, dubVolume, promptStyle, translationModel, cacheDir, cacheMaxGb]);
 
   const handleSelectModel = async (path: string) => {
     if (!path) return;
@@ -294,13 +328,16 @@ export default function App() {
               <option value="auto">Авто — по модели (рекомендуется)</option>
               <option value="insttrans">instTrans — для Index-Translate</option>
               <option value="chat">Chat — для Gemma и прочих чат-моделей</option>
+              <option value="hymt">Hy-MT — для Hunyuan-MT</option>
             </select>
             <p className="hint">
               {promptStyle === "auto"
-                ? "Index-Translate получает свой родной формат instTrans, остальные модели — наш chat-промпт с контекстом."
+                ? "Index-Translate получает свой родной формат instTrans, Hy-MT — hyMT, остальные модели — наш chat-промпт с контекстом."
                 : promptStyle === "insttrans"
                   ? "Формат instTrans. С чужими моделями (Gemma) перевод станет хуже."
-                  : "Наш chat-промпт. С Index-Translate он ломается: модель дублирует соседние реплики."}
+                  : promptStyle === "hymt"
+                    ? "Короткий формат Hunyuan-MT: инструкция перед исходником, без истории. Для Gemma/Index-Translate не подходит."
+                    : "Наш chat-промпт. С Index-Translate он ломается: модель дублирует соседние реплики."}
             </p>
           </div>
 
@@ -320,15 +357,33 @@ export default function App() {
               <label>Громкость оригинального звука: {mixVolume}%</label>
               <input
                 type="range"
-                min="15"
-                max="80"
+                min="0"
+                max="100"
                 value={mixVolume}
                 onChange={(e) => setMixVolume(Number(e.target.value))}
                 className="slider"
               />
               <div className="slider-labels">
-                <span>15%</span>
-                <span>80%</span>
+                <span>0%</span>
+                <span>100%</span>
+              </div>
+            </div>
+          )}
+
+          {enableDubbing && (
+            <div className="card">
+              <label>Громкость дубляжа: {dubVolume}%</label>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                value={dubVolume}
+                onChange={(e) => setDubVolume(Number(e.target.value))}
+                className="slider"
+              />
+              <div className="slider-labels">
+                <span>0%</span>
+                <span>100%</span>
               </div>
             </div>
           )}
@@ -421,6 +476,10 @@ export default function App() {
         <Settings
           ffmpegPath={ffmpegPath}
           setFfmpegPath={setFfmpegPath}
+          cacheDir={cacheDir}
+          setCacheDir={setCacheDir}
+          cacheMaxGb={cacheMaxGb}
+          setCacheMaxGb={setCacheMaxGb}
         />
       )}
 

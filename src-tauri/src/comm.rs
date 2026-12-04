@@ -40,7 +40,12 @@ pub struct PipelineConfig {
     pub output_format: String,
     pub ffmpeg_path: Option<String>,
     pub enable_dubbing: bool,
+    /// Громкость оригинала при микшировании с дубляжом (0..1).
     pub mix_volume: f64,
+    /// Громкость дубляжа (0..1). Независима от `mix_volume`; `#[serde(default)]`
+    /// = 1.0, чтобы старые вызовы без поля не приглушали озвучку молча.
+    #[serde(default = "default_dub_volume")]
+    pub dub_volume: f64,
     /// Формат промпта перевода из настроек (`auto` | `insttrans` | `chat`).
     ///
     /// Живёт здесь, а не в глобальном состоянии или в `env::var` посреди
@@ -54,6 +59,9 @@ pub struct PipelineConfig {
     #[serde(default)]
     pub prompt_style: Option<String>,
 }
+
+/// Дефолт громкости дубляжа: 1.0 — «как есть», как было до появления поля.
+fn default_dub_volume() -> f64 { 1.0 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineContext {

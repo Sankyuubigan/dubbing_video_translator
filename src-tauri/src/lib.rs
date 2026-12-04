@@ -38,6 +38,12 @@ fn is_pipeline_busy() -> bool {
     PIPELINE_BUSY.load(Ordering::SeqCst)
 }
 
+/// Публичный доступ к флагу занятости для live-модуля (взаимоисключение:
+/// офлайн-пайплайн и Live-дубляж не могут делить движки в VRAM).
+pub fn pipeline_busy() -> bool {
+    PIPELINE_BUSY.load(Ordering::SeqCst)
+}
+
 #[tauri::command]
 fn cancel_pipeline() -> bool {
     let was_set = cancel_flag().swap(true, Ordering::SeqCst);
@@ -209,10 +215,18 @@ fn process_video(
     app_handle: tauri::AppHandle,
     state: tauri::State<AppState>,
 ) -> Result<String, String> {
-    let _guard = match PipelineGuard::try_acquire() {
-        Some(g) => g,
-        None => return Err("Pipeline уже запущен".to_string()),
-    };
+    // Ранняя проверка занятости ДО запуска потока: юзер получает понятную
+    // ошибку сразу, а не прогресс-событие позже (гвард внутри потока).
+    if PIPELINE_BUSY.load(Ordering::SeqCst) {
+        return Err("Pipeline уже запущен".to_string());
+    }
+    if live::is_running() {
+        return Err(
+            "Сначала остановите Live-сессию: движки (LLM/TTS) не могут работать в двух \
+             пайплайнах одновременно (VRAM)"
+                .to_string(),
+        );
+    }
 
     let app_cfg = state.config.lock().unwrap().clone();
 
@@ -222,11 +236,52 @@ fn process_video(
         ffmpeg_path: app_cfg.ffmpeg_path.clone(),
         enable_dubbing: enable_dubbing.unwrap_or(false),
         mix_volume: app_cfg.mix_volume,
+        dub_volume: app_cfg.dub_volume,
         prompt_style: Some(app_cfg.prompt_style.clone()),
     };
 
     let handle = app_handle.clone();
+    // Э0.6: guard ОБЯЗАН жить внутри рабочего потока. Раньше он объявлялся в
+    // команде и дропался сразу после `Ok("started")` — PIPELINE_BUSY сбрасывался
+    // через миллисекунды, и второй process_video запускал ВТОРОЙ пайплайн
+    // поверх первого (двойной TTS в VRAM → OOM). Плюс Live-сессия и офлайн
+    // пайплайн делят llama-server/CosyVoice3 — их взаимоисключение тоже тут.
     std::thread::spawn(move || {
+        let _guard = match PipelineGuard::try_acquire() {
+            Some(g) => g,
+            None => {
+                handle
+                    .emit(
+                        "pipeline-progress",
+                        ProgressUpdate {
+                            stage: "error".to_string(),
+                            percent: 0.0,
+                            result_path: None,
+                            error_message: Some("Pipeline уже запущен".to_string()),
+                        },
+                    )
+                    .ok();
+                return;
+            }
+        };
+        if live::is_running() {
+            handle
+                .emit(
+                    "pipeline-progress",
+                    ProgressUpdate {
+                        stage: "error".to_string(),
+                        percent: 0.0,
+                        result_path: None,
+                        error_message: Some(
+                            "Сначала остановите Live-сессию: движки (LLM/TTS) не могут работать \
+                             в двух пайплайнах одновременно (VRAM)"
+                                .to_string(),
+                        ),
+                    },
+                )
+                .ok();
+            return;
+        }
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let ctx = PipelineContext::new(cfg);
             pipeline::run(ctx)
@@ -452,12 +507,21 @@ fn base_builder(app_cfg: config::AppConfig) -> tauri::Builder<tauri::Wry> {
             live::live_stop,
             live::live_status,
             live::live_synth,
+            live::live_player_time,
+            live::live_cache_phrases,
+            live::live_save_to_disk,
         ])
 }
 
 /// Общий для GUI и headless вход: логгер (с ловлей паники до создания
 /// приложения) + папка конфига плагина движка LLM.
 fn init_logging_and_engine_config() {
+    // Зеркало логов — строго НАШ `<проект>/test/last_logs.txt`. Без явного
+    // пути плагин резолвит файл от каталога exe, а exe из общего кэша
+    // (`D:\Programs\cargo-target\release`) лежит рядом с чужой папкой test/:
+    // все приложения писали в один файл, и в «наших» логах были чужие строки
+    // (инцидент 02.12.26). Путь задаётся ДО early_init (first-wins).
+    plugin_log_collector::set_last_logs_file(crate::paths::last_logs_file_txt());
     plugin_log_collector::early_init(LOG_FILE_NAME);
     plugin_llama_engine::engine::config::set_app_data_dir_name(APP_DATA_DIR_NAME);
 }
@@ -541,6 +605,7 @@ fn run_pipeline_blocking(
         ffmpeg_path: cfg.ffmpeg_path.clone(),
         enable_dubbing,
         mix_volume: cfg.mix_volume,
+        dub_volume: cfg.dub_volume,
         prompt_style: Some(cfg.prompt_style),
     };
     let ctx = comm::PipelineContext::new(pcfg);
@@ -634,16 +699,30 @@ pub fn run() {
                 let mode_arg = std::env::var("DEEDUB_LIVE_SELFTEST_MODE")
                     .ok()
                     .filter(|s| !s.trim().is_empty());
+                // Прокси селфтеста: в GUI его вводит юзер, в headless-прогоне
+                // источник «url» без прокси часто не открывается вовсе
+                // (googlevideo → -10054), поэтому прокси задаётся env.
+                let proxy_env = std::env::var("DEEDUB_LIVE_SELFTEST_PROXY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty());
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     log::info!(
                         "LIVE-SELFTEST: старт (source={source}, target={target}, duration={duration}s)"
                     );
+                    // Голос селфтеста: по умолчанию фикстура, но
+                    // DEEDUB_LIVE_SELFTEST_NOVOICE=1 гоняет путь БЕЗ ручного
+                    // WAV — ровно тот, которым пользуется юзер (авто-клон из
+                    // самого ролика). Без этого env баг «дубляжа нет» в
+                    // селфтесте не воспроизводился: фикстура его маскировала.
+                    let no_voice = std::env::var("DEEDUB_LIVE_SELFTEST_NOVOICE")
+                        .as_deref()
+                        == Ok("1");
                     let voice = crate::paths::temp_dir().join("live_selftest_voice.wav");
-                    let voice_s = if voice.is_file() {
-                        voice.to_string_lossy().to_string()
-                    } else {
+                    let voice_s = if no_voice || !voice.is_file() {
                         String::new()
+                    } else {
+                        voice.to_string_lossy().to_string()
                     };
                     let res = match source.as_str() {
                         "file" => {
@@ -669,7 +748,7 @@ pub fn run() {
                                 String::new(),
                                 None,
                                 None,
-                                None,
+                                proxy_env.clone(),
                                 None,
                                 Some("url".into()),
                                 Some(target.clone()),
@@ -707,9 +786,19 @@ pub fn run() {
                     // фронт за LEAD-секунды до t0. t0/t1 далеко в будущем, у
                     // события живёт только счётчик DUB_N. В watch-режиме
                     // озвучки нет (движков нет) — проба бессмысленна.
+                    //
+                    // В vod|file пробы НЕТ по архитектуре (ТЗ 2.4): фронт там
+                    // ничего не триггерит, озвучку делает фоновый bulk-воркер
+                    // из очереди кэша. `tts_tx` у прогрессивной сессии пуст, и
+                    // live_synth честно падал «Озвучка выключена».
+                    let progressive = live::live_status().play_mode.as_str() != "live";
                     if mode_arg.as_deref() == Some("watch") {
                         log::info!(
                             "LIVE-SELFTEST: watch-режим — проба озвучки пропущена (движков нет)"
+                        );
+                    } else if progressive {
+                        log::info!(
+                            "LIVE-SELFTEST: vod|file — проба live_synth не нужна (озвучка идёт фоновым bulk-воркером)"
                         );
                     } else {
                         let sh2 = sh.clone();
@@ -744,6 +833,35 @@ pub fn run() {
                         st.segments_failed,
                         st.last_error,
                     );
+                    // Э3: состояние слоёного кэша — главный индикатор Этапа 3.
+                    // Повторный запуск с тем же TARGET должен дать здесь
+                    // cache_phrases > 0 при cache_complete=true и НЕ поднимать
+                    // STT/MT (stt_state/mt_state = "cached").
+                    log::info!(
+                        "LIVE-SELFTEST: cache key='{}' src={} phrases={} dub={} complete={} size={}MB",
+                        st.cache_key,
+                        st.cache_source,
+                        st.cache_phrases,
+                        st.cache_dub_count,
+                        st.cache_complete,
+                        st.cache_size_bytes / 1048576,
+                    );
+                    // Э3: полный путь «Сохранить на диск» — мукс source + SRT +
+                    // дубляж в реальный файл. Включается env-каталогом, иначе
+                    // каждый селфтест писал бы многомегабайтный mp4 впустую.
+                    if let Ok(dest) = std::env::var("DEEDUB_LIVE_SELFTEST_SAVE") {
+                        if !dest.trim().is_empty() {
+                            match live::live_save_to_disk(sh.clone(), dest.clone(), None).await {
+                                Ok(rep) => log::info!(
+                                    "LIVE-SELFTEST: сохранено '{}' (дубляж={}, {:.1}с)",
+                                    rep.output,
+                                    rep.with_dub,
+                                    rep.duration_s
+                                ),
+                                Err(e) => log::error!("LIVE-SELFTEST: сохранить не удалось: {e}"),
+                            }
+                        }
+                    }
                     let _ = live::live_stop().await;
                     log::info!("LIVE-SELFTEST: завершение, exit(0)");
                     std::process::exit(0);
@@ -858,6 +976,7 @@ pub fn run_mt_ab(video_path: String, json_path: String) -> i32 {
             ffmpeg_path: cfg.ffmpeg_path.clone(),
             enable_dubbing: false,
             mix_volume: 1.0,
+            dub_volume: 1.0,
             prompt_style: Some(cfg.prompt_style),
         });
         ctx.subtitle_chunks = Some(src);
@@ -925,6 +1044,7 @@ mod tests {
             ffmpeg_path: cfg.ffmpeg_path.clone(),
             enable_dubbing: false,
             mix_volume: 1.0,
+            dub_volume: 1.0,
             prompt_style: Some(cfg.prompt_style.clone()),
         };
         let ctx = PipelineContext::new(pipeline_cfg);

@@ -13,8 +13,14 @@ pub struct AppConfig {
     pub output_format: String,
     pub ffmpeg_path: Option<String>,
     pub enable_dubbing: bool,
+    /// Громкость ОРИГИНАЛА при микшировании с дубляжом (0..1).
     #[serde(default = "default_mix_volume")]
     pub mix_volume: f64,
+    /// Громкость ДУБЛЯЖА при микшировании (0..1). Независима от `mix_volume`:
+    /// раньше регулировать можно было только оригинал, а дубляж шёл «как есть»,
+    /// и поднять/приглушить саму озвучку было нечем.
+    #[serde(default = "default_dub_volume")]
+    pub dub_volume: f64,
     /// Формат промпта перевода: `auto` | `insttrans` | `chat`.
     ///
     /// Не в конфиге плагина, потому что это поведение нашего приложения, а не
@@ -28,9 +34,22 @@ pub struct AppConfig {
     /// config.toml поля нет — это «не выбрана», а не ошибка разбора файла.
     #[serde(default)]
     pub translation_model: Option<String>,
+    /// Корень слоёного кэша Live (Этап 3). `None`/пусто — дефолт
+    /// `~/.deedub/cache/live`. НЕ `temp/`: кэш переживает перезапуск.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
+    /// Лимит кэша в ГиБ; 0 — без лимита. LRU-вытеснение никогда не трогает
+    /// ролик, который сейчас смотрится (пин активной сессии).
+    #[serde(default = "default_cache_max_gb")]
+    pub cache_max_gb: f64,
 }
 
+fn default_cache_max_gb() -> f64 { 20.0 }
+
 fn default_mix_volume() -> f64 { 0.15 }
+
+/// 1.0 — дубляж по умолчанию идёт в полную силу (как раньше «как есть»).
+fn default_dub_volume() -> f64 { 1.0 }
 
 /// `auto` — определять формат по модели. Единственный безопасный дефолт:
 /// у Index-Translate канонический формат instTrans, у Gemma и прочих чат-
@@ -45,8 +64,11 @@ impl Default for AppConfig {
             ffmpeg_path: None,
             enable_dubbing: false,
             mix_volume: 0.15,
+            dub_volume: 1.0,
             prompt_style: default_prompt_style(),
             translation_model: None,
+            cache_dir: None,
+            cache_max_gb: default_cache_max_gb(),
         }
     }
 }

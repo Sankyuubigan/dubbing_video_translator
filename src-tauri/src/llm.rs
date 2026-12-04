@@ -153,7 +153,23 @@ impl LlmSession {
         messages: &[LlmMessage],
         temperature: Option<f32>,
     ) -> Result<GenerationResult, String> {
-        if crate::is_cancelled() {
+        self.generate_with_cancel(messages, temperature, crate::cancel_flag())
+    }
+
+    /// Как [`generate`](Self::generate), но с ЯВНЫМ токеном отмены (Э0.5).
+    ///
+    /// Раньше `generate` всегда брал глобальный флаг офлайн-пайплайна: Stop
+    /// live-сессии не прерывал генерацию текущей фразы (модель дорабатывала до
+    /// 512 токенов), а параллельный офлайн-пайплайн мог поднять ВТОРОЙ
+    /// llama-server — на 16 ГБ VRAM это OOM. Live-MT передаёт флаг сессии.
+    pub fn generate_with_cancel(
+        &self,
+        messages: &[LlmMessage],
+        temperature: Option<f32>,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<GenerationResult, String> {
+        use std::sync::atomic::Ordering;
+        if cancel.load(Ordering::SeqCst) {
             return Err("Отменено пользователем".to_string());
         }
 
@@ -192,7 +208,7 @@ impl LlmSession {
             &params,
             "Auto",
             true, // disable_reasoning: думатель выключен — ответ без CoT
-            crate::cancel_flag(),
+            cancel,
             "translate",
             None,
             |_, _| {},
@@ -234,8 +250,7 @@ pub fn message(role: &str, content: String) -> LlmMessage {
     LlmMessage {
         role: role.to_string(),
         content,
-        tool_calls: None,
-        tool_call_id: None,
+        ..Default::default()
     }
 }
 
