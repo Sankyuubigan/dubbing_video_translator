@@ -48,6 +48,8 @@ fn noisy_engine_line(line: &str) -> bool {
 pub struct SttEngine {
     pub child: Child,
     pub ws_port: u16,
+    // Windows закроет назначенный процесс при исчезновении хоста даже без Drop.
+    _job: Option<engine_proc_util::JobGuard>,
 }
 
 impl SttEngine {
@@ -103,6 +105,18 @@ impl SttEngine {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let mut child = cmd.spawn().map_err(|e| format!("Live-STT: не запустить crispasr: {e}"))?;
+        let pid = child.id();
+        // Привязываем сразу: во время health-ожидания или при выходе без Drop
+        // Windows сама закроет назначенный процесс вместе с приложением.
+        let job = engine_proc_util::JobGuard::assign(&child);
+        #[cfg(windows)]
+        if job.is_some() {
+            log::info!("Live-STT: crispasr PID {pid} назначен в kill-job");
+        } else {
+            log::error!(
+                "Live-STT: не назначить crispasr PID {pid} в kill-job — при выходе без Drop он может остаться сиротой"
+            );
+        }
 
         // stderr → общий лог (движок пишет загрузку модели и ошибки туда).
         // VAD-подсистема CrispASR печатает отладочный лог на КАЖДЫЙ кусок
@@ -123,7 +137,7 @@ impl SttEngine {
 
         Self::wait_health(&mut child, ws_port)?;
         log::info!("Live-STT: движок готов (ws-port {ws_port})");
-        Ok(Self { child, ws_port })
+        Ok(Self { child, ws_port, _job: job })
     }
 
     /// GET /health до успеха или выхода процесса (как stt.rs::ensure плагина).

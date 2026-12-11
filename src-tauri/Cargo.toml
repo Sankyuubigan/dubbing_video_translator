@@ -77,6 +77,8 @@ tauri-plugin-fs = "2.0.0-rc"
 tauri-plugin-process = "2.0.0-rc"
 plugin-speech-gen-engine = { path = "../../cross-app-plugins/plugin-speech-gen-engine" }
 plugin-log-collector = { path = "../../cross-app-plugins/plugin-log-collector" }
+# Общая OS-гарантия завершения дочерних движков (Live-STT): KILL_ON_JOB_CLOSE.
+engine-proc-util = { path = "../../cross-app-plugins/engine-proc-util" }
 # Единый движок скачивания: его использует плагин движка LLM для загрузки
 # llama-server.exe и моделей (desktop §6.7 — LLM только отдельным процессом).
 plugin-downloader = { path = "../../cross-app-plugins/plugin-downloader" }
