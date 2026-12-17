@@ -117,5 +117,10 @@ reqwest = { version = "0.12", features = ["json", "socks"] }
 axum = "0.8"
 chrono = "0.4"
 
+# Свободное место на дисках для выбора корня кэша Live (не на C:).
+# Версия 0.52 уже в Cargo.lock транзитивно — новых загрузок нет.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
 [features]
 default = []

@@ -164,6 +164,10 @@ fn hex16(digest: &[u8]) -> String {
 /// (temp/ чистится), а многогигабайтный мусор в системном %TEMP% запрещён
 /// core §1.2.
 ///
+/// По умолчанию кэш уводится с системного диска: [`default_root`] выбирает
+/// фиксированный диск с наибольшим свободным местом (C: — только если других
+/// нет). Явный `cache_dir` в настройках и env `DEEDUB_CACHE_DIR` важнее.
+///
 /// Резолв кэшируется: слой спрашивается на каждую фразу, а `config::load()` —
 /// чтение файла с диска. `cache_dir` меняется только в настройках, и те зовут
 /// [`refresh_root`].
@@ -184,7 +188,7 @@ pub fn root() -> PathBuf {
         Some(p) => PathBuf::from(p),
         None => match cfg.cache_dir.as_deref() {
             Some(p) if !p.trim().is_empty() => PathBuf::from(p),
-            _ => crate::config::config_path().join("cache").join("live"),
+            _ => default_root(),
         },
     };
     if let Err(e) = std::fs::create_dir_all(&root) {
@@ -192,6 +196,75 @@ pub fn root() -> PathBuf {
     }
     *g = Some(root.clone());
     root
+}
+
+/// Корень кэша по умолчанию, когда пользователь не выбрал папку.
+///
+/// Сначала — фиксированный диск с наибольшим свободным местом (кроме C:),
+/// подкаталог `DeeDubCache/live`; если другого диска нет — прежний
+/// `~/.deedub/cache/live`. Так кэш роликов (гигабайты) не съедает системный
+/// диск, а на однодисковой машине поведение не меняется.
+fn default_root() -> PathBuf {
+    match best_cache_drive() {
+        Some(drive) => drive.join("DeeDubCache").join("live"),
+        None => crate::config::config_path().join("cache").join("live"),
+    }
+}
+
+/// Фиксированный не-системный диск с наибольшим свободным местом.
+/// `None` — Windows-API недоступен, других дисков нет или все они не фиксированные.
+#[cfg(windows)]
+fn best_cache_drive() -> Option<PathBuf> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+    };
+
+    /// `DRIVE_FIXED` из Win32 (лежит в `System::WindowsProgramming`, ради одной
+    /// константы тянуть фичу не хочется).
+    const DRIVE_FIXED: u32 = 3;
+
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return None;
+    }
+    let mut best: Option<(u64, PathBuf)> = None;
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        if letter.eq_ignore_ascii_case(&'C') {
+            continue; // системный диск не выбираем, пока есть альтернатива
+        }
+        let root = format!("{letter}:\\");
+        let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+        // Только локальные фиксированные диски: сетевые/съёмные/оптические
+        // могут исчезнуть вместе с кэшем.
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_FIXED {
+            continue;
+        }
+        let mut free = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        if best.as_ref().map_or(true, |(best_free, _)| free > *best_free) {
+            best = Some((free, PathBuf::from(root)));
+        }
+    }
+    best.map(|(_, drive)| drive)
+}
+
+#[cfg(not(windows))]
+fn best_cache_drive() -> Option<PathBuf> {
+    None
 }
 
 /// Сбросить закэшированный корень (после смены `cache_dir` в настройках).

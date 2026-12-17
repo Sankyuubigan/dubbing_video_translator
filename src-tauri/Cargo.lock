@@ -1372,6 +1372,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tungstenite",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
